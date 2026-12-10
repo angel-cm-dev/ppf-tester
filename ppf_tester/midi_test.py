@@ -102,18 +102,30 @@ class MidiIn:
     """Entrada MIDI (teclado controlador o el propio PSR).
     on_note(nota, velocidad) y on_off(nota) se llaman desde otro hilo."""
 
-    def __init__(self, port: int, on_note, on_off=None):
-        self.on_note, self.on_off = on_note, on_off
+    def __init__(self, port: int, on_note, on_off=None, on_raw=None):
+        self.on_note, self.on_off, self.on_raw = on_note, on_off, on_raw
         if not WIN:
             self._rt = _rtmidi().MidiIn()
             self._rt.open_port(port)
-            self._rt.set_callback(lambda ev, _d: _despachar(*(list(ev[0]) + [0, 0])[:3], self.on_note, self.on_off))
+            self._rt.ignore_types(timing=False)
+
+            def cb(ev, _d):
+                st, d1, d2 = (list(ev[0]) + [0, 0])[:3]
+                if self.on_raw is not None and st != 0xF8:
+                    self.on_raw(st, d1, d2)
+                _despachar(st, d1, d2, self.on_note, self.on_off)
+            self._rt.set_callback(cb)
             return
         self.mm = _winmm()
         self.h = wintypes.HANDLE()
 
         def proc(h, msg, inst, p1, p2):
             if msg == 0x3C3:                      # MIM_DATA
+                if self.on_raw is not None and (p1 & 0xFF) != 0xF8:   # sin el reloj (24 por negra)
+                    try:
+                        self.on_raw(p1 & 0xFF, (p1 >> 8) & 0x7F, (p1 >> 16) & 0x7F)
+                    except Exception:  # noqa: BLE001
+                        pass
                 _despachar(p1 & 0xFF, (p1 >> 8) & 0x7F, (p1 >> 16) & 0x7F, self.on_note, self.on_off)
 
         self._cb = _MidiInProc(proc)              # mantener la referencia viva
@@ -151,6 +163,38 @@ class MidiOut:
             self._rt.send_message([status & 0xFF, d1 & 0x7F, d2 & 0x7F])
             return
         self.mm.midiOutShortMsg(self.h, status | (d1 << 8) | (d2 << 16))
+
+    def sysex(self, data: bytes | list[int]):
+        """Mensaje exclusivo completo (F0 ... F7): Yamaha lo usa para Start/Stop, secciones y tempo."""
+        data = bytes(data)
+        if not WIN:
+            self._rt.send_message(list(data))
+            return
+
+        class MIDIHDR(ctypes.Structure):
+            _fields_ = [("lpData", ctypes.c_char_p), ("dwBufferLength", wintypes.DWORD),
+                        ("dwBytesRecorded", wintypes.DWORD), ("dwUser", ctypes.c_size_t),
+                        ("dwFlags", wintypes.DWORD), ("lpNext", ctypes.c_void_p),
+                        ("reserved", ctypes.c_size_t), ("dwOffset", wintypes.DWORD),
+                        ("dwReserved", ctypes.c_size_t * 8)]
+        buf = ctypes.create_string_buffer(data, len(data))
+        hdr = MIDIHDR(ctypes.cast(buf, ctypes.c_char_p), len(data), len(data), 0, 0, None, 0, 0)
+        tam = ctypes.sizeof(hdr)
+        if self.mm.midiOutPrepareHeader(self.h, ctypes.byref(hdr), tam):
+            raise RuntimeError("No se pudo preparar el mensaje SysEx para el puerto MIDI.")
+        if self.mm.midiOutLongMsg(self.h, ctypes.byref(hdr), tam):
+            self.mm.midiOutUnprepareHeader(self.h, ctypes.byref(hdr), tam)
+            raise RuntimeError("El puerto MIDI no aceptó el mensaje SysEx.")
+        for _ in range(500):                        # esperar a que salga (MHDR_DONE)
+            if hdr.dwFlags & 1:
+                break
+            time.sleep(0.002)
+        else:
+            self.mm.midiOutReset(self.h)            # el driver no terminó: se cancela antes de liberar el búfer
+        for _ in range(50):
+            if self.mm.midiOutUnprepareHeader(self.h, ctypes.byref(hdr), tam) != 65:   # 65 = MIDIERR_STILLPLAYING
+                break
+            time.sleep(0.002)
 
     def note(self, ch: int, note: int, vel: int):
         self.send(0x90 | (ch - 1), note, vel)

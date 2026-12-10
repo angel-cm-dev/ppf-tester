@@ -470,12 +470,15 @@ class OpcionesImport:
     procesar: bool = True
     intensidad: float = 0.5
     dinamica_natural: bool = False
+    dinamica: float = 1.0          # con dinámica natural: 1 = diferencias reales entre capas, 0.5 = la mitad (en dB)
     hihat_grupo: bool = True
     ambiente: float = 0.4          # mezcla de micrófonos: cuánto overhead/sala
     sala: float = 0.0              # sala integrada en la muestra (0..1)
     sala_tam: float = 0.4
     nivel_teclado: bool = True     # nivel de referencia por pieza (como los kits del teclado)
     corregir_fase: bool = True
+    capas_max: int | None = None   # None = según el modelo (2 en teclados con poca memoria, 4 en el resto)
+    kit_mb: float | None = None    # memoria para este kit; None = la recomendada para el modelo
 
 
 LARGO_MAX = {"bombo": 1.6, "caja": 1.8, "tom": 2.5, "hihat": 1.6, "ride": 5.0, "crash": 5.0, "perc": 2.0}
@@ -546,7 +549,8 @@ def planificar(piezas: list[Pieza], op: OpcionesImport, log=lambda s: None) -> P
     """Prepara el audio y ajusta capas/colas a la memoria del modelo."""
     m = modelos.MODELOS[op.modelo]
     activas = [p for p in piezas if p.usar]
-    tope_capas = 2 if m.memoria_mb < 100 else 4
+    tope_capas = op.capas_max or (2 if m.memoria_mb < 100 else 4)
+    limite_mb = op.kit_mb or m.kit_max_mb
     estereo = op.estereo_platos and m.memoria_mb >= 100
     factor, tail_db = 1.0, -60.0
     pasos: list[str] = []
@@ -574,8 +578,9 @@ def planificar(piezas: list[Pieza], op: OpcionesImport, log=lambda s: None) -> P
 
             def nivelar(k, pk_fuerte=pk_fuerte, g_ref=g_ref):
                 y = audio[k]
-                ref = pk_fuerte if op.dinamica_natural else max(np.abs(y).max(), 1e-9)
-                kk = k + (op.dinamica_natural and round(float(pk_fuerte), 4), round(g_ref, 1))
+                propio = max(np.abs(y).max(), 1e-9)
+                ref = (propio * (pk_fuerte / propio) ** op.dinamica) if op.dinamica_natural else propio
+                kk = k + (op.dinamica_natural and round(float(pk_fuerte), 4), round(op.dinamica, 2), round(g_ref, 1))
                 if kk not in audio:
                     audio[kk] = np.clip(y * (10 ** ((-0.5 + g_ref) / 20) / ref), -1, 32767 / 32768)
                 return kk
@@ -601,7 +606,7 @@ def planificar(piezas: list[Pieza], op: OpcionesImport, log=lambda s: None) -> P
                     v0, i = v1 + 1, i + 1
         usadas = {k for v in capas_map.values() for _, _, k in v}
         mb = sum(audio[k].shape[0] * audio[k].shape[1] * 2 for k in usadas) / 1e6
-        if mb <= m.kit_max_mb or intento == 9:
+        if mb <= limite_mb or intento == 9:
             break
         if estereo:
             estereo = False
@@ -637,7 +642,7 @@ def _onda(nombre: str, x: np.ndarray) -> Wave:
 
 
 def _sub_elemento(xml: str, nota: int, bloque: str, tag: str, valor: str) -> str:
-    em = re.search(rf'<voiceElement number="{nota}"[^>]*>.*?</voiceElement>', xml, re.S)
+    em = re.search(rf'<voiceElement\b[^>]*?\bnumber="{nota}"[^>]*>.*?</voiceElement>', xml, re.S)
     if not em:
         return xml
     el = em.group(0)
@@ -693,7 +698,8 @@ def construir(plan: Plan, op: OpcionesImport, salida: str) -> Pack:
             kbs.append(b)
         m = re.search(rf'<waveform number="{p.nota}">.*?</waveform>', xml, re.S)
         wf = m.group(0)
-        wf = re.sub(r"<maxSampleCount>\d+</maxSampleCount>", f"<maxSampleCount>{2 * len(lay)}</maxSampleCount>", wf, count=1)
+        # suena una capa por golpe: L + R = 2 muestras simultáneas (con la suma de capas EM no deja instalar)
+        wf = re.sub(r"<maxSampleCount>\d+</maxSampleCount>", "<maxSampleCount>2</maxSampleCount>", wf, count=1)
         wf = re.sub(r"<useStereoCh>\w+</useStereoCh>", "<useStereoCh>ON</useStereoCh>", wf, count=1)
         wf = wf.replace("</waveform>", "".join(kbs) + " </waveform>")
         xml = xml[:m.start()] + wf + xml[m.end():]

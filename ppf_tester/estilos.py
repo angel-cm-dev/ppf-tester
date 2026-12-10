@@ -173,7 +173,11 @@ def _eventos(trk: bytes):
 
 def leer(path: str) -> Estilo:
     with open(path, "rb") as f:
-        d = f.read()
+        return leer_bytes(f.read(), path)
+
+
+def leer_bytes(d: bytes, path: str = "estilo.sty") -> Estilo:
+    """Lee un estilo desde sus bytes (por ejemplo, uno incluido dentro de un pack .ppf)."""
     try:
         ppq, pistas = _pistas(d)
     except (struct.error, IndexError) as e:

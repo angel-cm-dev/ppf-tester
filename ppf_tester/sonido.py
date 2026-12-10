@@ -191,6 +191,19 @@ def dsp_conv(x: np.ndarray, h: np.ndarray) -> np.ndarray:
 CORTE = {"bombo": 2200, "caja": 3200, "tom": 2600, "hihat": 4500, "ride": 4500, "crash": 4000, "perc": 3600}
 
 
+def _energia(x: np.ndarray, sr: float, ms: float = 200.0) -> float:
+    """RMS de los primeros 'ms' desde el golpe (lo que el oído juzga como «volumen» de un golpe)."""
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    a = np.abs(x).max(axis=1)
+    if not len(a) or a.max() == 0:
+        return 0.0
+    on = int(np.argmax(a > a.max() * 0.05))
+    seg = x[on:on + max(1, int(sr * ms / 1000))]
+    return float(np.sqrt(np.mean(seg ** 2)))
+
+
 def capa_suave(x: np.ndarray, sr: float, tipo: str, factor: float, touch_db: float = -12.0) -> np.ndarray:
     """Golpe suave sintetizado a partir del fuerte, con un modelo de timbre por velocidad.
 
@@ -224,8 +237,13 @@ def capa_suave(x: np.ndarray, sr: float, tipo: str, factor: float, touch_db: flo
     if tipo in ("ride", "crash", "hihat"):
         t = np.arange(len(y)) / sr
         y = y * np.exp(-t * (0.6 * f))[:, None]
+    # mismo volumen percibido que el golpe fuerte (energía de los primeros 200 ms), no el mismo pico:
+    # con menos ataque, igualar el pico hacía que la capa suave sonara MÁS fuerte que la dura.
+    # Así el paso entre capas no salta y la curva de velocidad del teclado hace el resto.
+    y = y * (_energia(x, sr) / max(_energia(y, sr), 1e-12))
     pk = np.abs(y).max()
-    y = y * (pk0 / pk) if pk > 0 else y
+    if pk > pk0:                        # nunca más pico que el original
+        y = y * (pk0 / pk)
     # 6) cola que no se oiría a esa velocidad
     thr = pk0 * 10 ** ((-74 - touch_db) / 20)
     a = np.abs(y).max(axis=1)

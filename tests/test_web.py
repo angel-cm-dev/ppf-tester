@@ -37,6 +37,21 @@ class Sincronia(unittest.TestCase):
                 self.assertIn(f'"{m}"', txt, f"{m} falta en {f}")
 
 
+class Versiones(unittest.TestCase):
+    def test_versiones_coinciden(self):
+        """El modo sin conexión (sw.js) guarda las mismas versiones que pide la app."""
+        import re
+        leer = lambda f: open(os.path.join(WEB, f), encoding="utf-8").read()  # noqa: E731
+        app, sw, html = leer("app.js"), leer("sw.js"), leer("index.html")
+        v = re.search(r'const VERSION = "(\d+)"', app).group(1)
+        self.assertIn(f'"worker.js?v={v}"', sw)
+        self.assertIn(f"py/${{m}}.py?v={v}", sw)
+        for ref in re.findall(r'(app\.(?:css|js)\?v=\d+)', html):
+            self.assertIn(f'"{ref}"', sw, ref)
+        for ref in re.findall(r'"\./(audio\.js\?v=\d+)"', app):
+            self.assertIn(f'"{ref}"', sw, ref)
+
+
 class Puente(Base):
     def test_flujo_completo(self):
         import web_api as W
@@ -68,6 +83,23 @@ class Puente(Base):
         self.assertIn("Main A", est["secciones"])
         self.assertEqual(est["secciones"]["Fill In BA"]["etiqueta"], "Break")
         self.assertIsNotNone(est["faltan"])
+
+        pl = json.loads(W.plantillas())
+        self.assertIn("Solo compactar", pl["plantillas"])
+        res = json.loads(W.mejorar_kit(json.dumps({"modelo": "PSR-S670", "plantilla": "Worship moderno",
+                                                   "compactar": "media", "capas": "0"})))
+        self.assertLessEqual(res["mb1"], res["mb0"])
+        self.assertEqual(len(res["compat"]), 5)
+        info = json.loads(W.usar_version("mejorado"))
+        self.assertEqual(info["version"], "mejorado")
+        self.assertTrue(info["hay_mejorado"])
+        import ppf_format as P
+        self.assertEqual(P.load_pack_bytes(W.guardar_mejorado(), "x").errors, [])
+        self.assertEqual(json.loads(W.usar_version("original"))["version"], "original")
+        aj = json.loads(W.ajustar_pack("PSR-S670"))                  # «que entre en el teclado»
+        self.assertTrue(aj["cabe"])
+        self.assertEqual(P.load_pack_bytes(W.guardar_mejorado(), "x").errors, [])
+        W.usar_version("original")
 
         wav = W.crear_demo(json.dumps({"recorrido": False, "ritmos": ["Balada 4/4"], "compases": 1, "estilo": True}))
         self.assertEqual(wav[:4], b"RIFF")

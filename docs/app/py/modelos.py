@@ -1,7 +1,7 @@
 """Perfiles de teclados Yamaha PSR de la serie S y su memoria de expansión.
 
-Fuentes: hojas de especificaciones de Yamaha y distribuidores (S670 ≈ 32 MB,
-S770 160 MB, S970 512 MB, S775 280 MB, S975 768 MB).
+Fuentes: Yamaha Expansion Manager (VoiceWaveRomSize: S670 30 MB, S770 158 MB) y hojas de
+especificaciones (S970 512 MB, S775 280 MB, S975 768 MB).
 """
 from dataclasses import dataclass
 
@@ -17,8 +17,8 @@ class Modelo:
 
 
 MODELOS = {
-    "PSR-S670": Modelo("PSR-S670", 32, 2, 4.0, "Memoria muy limitada: kits compactos, 2 capas y sin capas en platos.", False),
-    "PSR-S770": Modelo("PSR-S770", 160, 3, 20.0, "Memoria media: 3 capas de velocidad sin problema."),
+    "PSR-S670": Modelo("PSR-S670", 30, 2, 4.0, "Memoria muy limitada: kits compactos, 2 capas y sin capas en platos.", False),
+    "PSR-S770": Modelo("PSR-S770", 158, 3, 20.0, "Memoria media: 3 capas de velocidad sin problema."),
     "PSR-S775": Modelo("PSR-S775", 280, 3, 30.0, "Memoria media-alta: 3 capas de velocidad."),
     "PSR-S970": Modelo("PSR-S970", 512, 3, 50.0, "Memoria amplia."),
     "PSR-S975": Modelo("PSR-S975", 768, 3, 60.0, "Memoria amplia."),

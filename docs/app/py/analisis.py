@@ -148,11 +148,13 @@ class KitReport:
     voice_type: str
     zones: list[dict]
     problems: list[Problem]
+    uid: str = ""
 
 
 def analyze_voice(pack: Pack, voice) -> KitReport:
     zones, problems = [], []
     used = set()
+    externas: set[str] = set()
     by_note: dict[int, list[tuple[int, int]]] = {}
     for el, kb, lo, hi, vlo, vhi in voice.zones():
         names = []
@@ -160,7 +162,9 @@ def analyze_voice(pack: Pack, voice) -> KitReport:
             used.add(s.wave_uid)
             w = pack.waves.get(s.wave_uid)
             if w is None:
-                problems.append(Problem("ERROR", "falta", f"La nota {note_name(lo)} usa una onda que no está en el archivo ({s.wave_uid[:8]}…)."))
+                # no viene en este archivo: Expansion Manager la toma de otro pack que se instale junto a este
+                # (o es una muestra comprimida de una voz de teclados anteriores)
+                externas.add(s.wave_uid)
             else:
                 names.append(w.name)
         fake_stereo = (len(kb.samples) == 2 and kb.samples[0].wave_uid == kb.samples[1].wave_uid)
@@ -229,7 +233,24 @@ def analyze_voice(pack: Pack, voice) -> KitReport:
             if lv < top - 15:
                 problems.append(Problem("INFO", "balance",
                                         f"{note_name(n)} '{nm}' está {top - lv:.0f} dB por debajo de la muestra más fuerte del kit."))
-    return KitReport(voice.name, voice.voice_type, zones, problems)
+    import re as _re
+    x = voice.xml_bytes.decode("utf-8", "replace")
+    exceso = 0
+    for wf in _re.findall(r'<waveform number="\d+">.*?</waveform>', x, _re.S):
+        kbs = [k.count("<sample ") for k in _re.findall(r"<keybank number=.*?</keybank>", wf, _re.S)]
+        m = _re.search(r"<maxSampleCount>(\d+)</maxSampleCount>", wf)
+        if kbs and m and int(m.group(1)) > max(kbs):
+            exceso += 1
+    if exceso:
+        problems.append(Problem("ERROR", "max_muestras",
+                                f"{exceso} tecla(s) declaran más muestras simultáneas de las que suenan (maxSampleCount): "
+                                "Expansion Manager no dejará instalar el kit. Se corrige al guardar con «Mejorar».", True))
+    externas -= getattr(pack, "comprimidas", set())
+    if externas:
+        problems.append(Problem("INFO", "otro_pack",
+                                f"{len(externas)} muestras de esta voz no vienen en este archivo: Expansion Manager las toma de "
+                                "otros packs que instales junto a este. Sin ellos, esas teclas quedan mudas."))
+    return KitReport(voice.name, voice.voice_type, zones, problems, voice.uid)
 
 
 def memory_bytes(pack: Pack) -> int:

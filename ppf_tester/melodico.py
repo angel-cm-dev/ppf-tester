@@ -373,7 +373,7 @@ def construir(plantilla: Pack, muestras: list[MuestraMel], op: OpcionesVoz, sali
     nuevo_wf = _set(nuevo_wf, "useStereoCh", "ON")
     xml = xml[:mw.start()] + nuevo_wf + xml[mw.end():]
     # el primer elemento cubre todo el teclado
-    me = re.search(r'<voiceElement number="\d+"[^>]*>.*?</voiceElement>', xml, re.S)
+    me = re.search(r'<voiceElement\b[^>]*?\bnumber="\d+"[^>]*>.*?</voiceElement>', xml, re.S)
     el = _set(_set(me.group(0), "noteLimitHi", "G8"), "noteLimitLo", "C-2")
     xml = xml[:me.start()] + el + xml[me.end():]
 

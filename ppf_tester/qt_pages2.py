@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog, 
 import mejora as Mj
 import modelos
 import motor as M
-from ppf_format import load_pack, note_name
+from ppf_format import load_pack, mismo_archivo, note_name
 from qt_fx import GlowPiano, LevelMeter, MemoryBars, WaveView, caption, card, icon
 from qt_pages import Page, btn, cell, hbox, problems_html, table, text_view, vbox
 from qt_theme import C
@@ -423,7 +423,7 @@ class ListenPage(Page):
             self.player = self.G.Reproductor(tocar, disp)
             metro = None
             if self.chk_metro.isChecked():
-                mixer = audio.mixer()
+                mixer = self.ctx.audio.mixer()
                 clicks = {True: self.G.click(True), False: self.G.click(False)}
                 metro = lambda acento: mixer.play(clicks[acento], 0, -1)  # noqa: E731
             self.player.start(self.groove.currentText(), float(self.bpm.value()),
@@ -545,7 +545,7 @@ class ListenPage(Page):
                                 "auriculares a tu interfaz.\n\nSe tocarán unas notas en el teclado. ¿Empezar?") != QMessageBox.StandardButton.Yes:
             return
         self.b_cal.setEnabled(False)
-        kit = self.ctx.kits[0]
+        kit = self.ctx.kit_activo
         ch = kb.sp_ch.value()
         engine = self.engine
         self.ctx.audio.close_live()
@@ -612,8 +612,8 @@ class ListenPage(Page):
 
 # ===================================================================== mejorar
 class ImprovePage(Page):
-    title = "Mejorar kit"
-    subtitle = "Procesado por pieza, balance, afinación, capas de velocidad y memoria según tu teclado."
+    title = "Mejorar y comprimir"
+    subtitle = "Mejora el kit pieza por pieza y comprime para que ocupe menos en tu teclado, sin perder calidad."
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -635,6 +635,12 @@ class ImprovePage(Page):
         self.model_lab.setWordWrap(True)
         l1.addWidget(self.model_lab)
         l1.addStretch(1)
+        self.b_ajustar = btn("Que entre en el teclado", "save")
+        self.b_ajustar.setToolTip("Reduce TODO el pack (kits, sonidos, estilos) hasta que quepa en la memoria del teclado elegido,\n"
+                                  "con la menor pérdida posible: sin pérdida → mono → 22 kHz en los sonidos con menos agudos.\n"
+                                  "No quita ninguna voz ni ninguna tecla. Crea un archivo nuevo; el original no se toca.")
+        self.b_ajustar.clicked.connect(self.ajustar_pack)
+        l1.addWidget(self.b_ajustar)
         top.addWidget(c1, 2)
         # opciones
         c2 = card()
@@ -681,8 +687,20 @@ class ImprovePage(Page):
         l3.addWidget(self.sala)
         l3.addWidget(caption("Capas de velocidad"))
         self.capas = QComboBox()
-        self.capas.addItems(["Auto (según modelo)", "Sin capas", "2 capas", "3 capas"])
+        self.capas.addItems(["Auto (según modelo)", "Sin capas", "2 capas", "3 capas", "4 capas"])
         l3.addWidget(self.capas)
+        l3.addWidget(caption("Comprimir"))
+        self.compactar = QComboBox()
+        self.compactar.addItems(["Sin pérdida (recomendado)", "No comprimir", "Suave: recorta colas", "Media", "Fuerte"])
+        self.compactar.setToolTip("Sin pérdida: quita solo el silencio digital del final (por debajo de -90 dB, no se oye)\n"
+                                  "y une las muestras repetidas. El sonido queda igual.\n"
+                                  "Suave / Media / Fuerte: además recortan la cola de cada golpe donde ya casi no suena\n"
+                                  "(ahorran más; «Fuerte» acorta también los platos).")
+        l3.addWidget(self.compactar)
+        self.chk_inicio = QCheckBox("Golpe inmediato (sin silencio inicial)")
+        self.chk_inicio.setChecked(True)
+        self.chk_inicio.setToolTip("Quita el silencio que algunas muestras traen antes del golpe:\nel kit responde en cuanto tocas.")
+        l3.addWidget(self.chk_inicio)
         top.addWidget(c3, 2)
         # plantillas
         c0 = card()
@@ -810,6 +828,51 @@ class ImprovePage(Page):
             self.modelo.setCurrentText(d["modelo"])
         self.ctx.toast(f"Plantilla «{name.lstrip('★ ')}» cargada", "INFO", 2000)
 
+    def ajustar_pack(self):
+        import ajustar as AJ
+        src = self.ctx.pack
+        if src is None:
+            return
+        modelo = modelos.MODELOS[self.modelo.currentText()]
+        self.b_ajustar.setEnabled(False)
+        self.ctx.toast(f"Ajustando el pack a {modelo.nombre} ({modelo.memoria_mb:.0f} MB)…", "INFO", 8000)
+
+        def job():
+            p = copy.deepcopy(src)
+            r = AJ.ajustar(p, modelo.memoria_mb)
+            return p, r
+
+        def done(res):
+            self.b_ajustar.setEnabled(True)
+            p, r = res
+            pasos = "".join(f"<tr><td style='padding:2px 10px 2px 0'><b>{x.accion}</b></td><td style='padding:2px 10px 2px 0'>{x.voz}</td>"
+                            f"<td style='color:{C['mut']}'>{x.detalle}</td></tr>" for x in r.pasos)
+            col = C["OK"] if r.cabe else C["ERROR"]
+            self.notes.setHtml(f"<p style='font-size:13pt'><b>{r.mb0:.2f} MB → <span style='color:{col}'>{r.mb1:.2f} MB</span></b> "
+                               f"({'cabe' if r.cabe else 'no cabe'} en {modelo.nombre}, {modelo.memoria_mb:.0f} MB)</p>"
+                               f"<p style='color:{C['mut']}'>No se quitó ninguna voz ni ninguna tecla. El kit de batería y los sonidos "
+                               f"más brillantes se tocan lo último.</p><table>{pasos}</table>")
+            if not r.cabe:
+                self.ctx.toast(f"Ni así cabe: {r.mb1:.1f} MB. Habría que quitar alguna voz.", "AVISO", 8000)
+                return
+            base = os.path.splitext(src.path)[0] + f"_{modelo.nombre.replace('PSR-', '')}.ppf"
+            out, _ = QFileDialog.getSaveFileName(self, "Guardar pack ajustado", base, "Yamaha Expansion Manager (*.ppf)")
+            if not out:
+                return
+            if mismo_archivo(out, src.path):
+                self.ctx.toast("Por seguridad no se sobrescribe el archivo original.", "AVISO")
+                return
+            p.save(out)
+            if load_pack(out).errors:
+                self.ctx.toast("El archivo guardado no pasó la verificación.", "ERROR")
+                return
+            self.ctx.toast(f"Listo: {os.path.basename(out)} · {r.mb1:.1f} MB · entra en {modelo.nombre}", "OK", 8000)
+
+        def fail(e):
+            self.b_ajustar.setEnabled(True)
+            self.ctx.toast(str(e), "ERROR")
+        self.ctx.run_bg(job, done, fail)
+
     def _save_tpl(self):
         import json
         from PySide6.QtWidgets import QInputDialog
@@ -864,7 +927,7 @@ class ImprovePage(Page):
         dst = QFileDialog.getExistingDirectory(self, "Carpeta donde guardar los kits mejorados", src)
         if not dst:
             return
-        if os.path.abspath(dst) == os.path.abspath(src):
+        if mismo_archivo(dst, src):
             dst = os.path.join(src, "mejorados")
         op = self._opts()
         self.b_batch.setEnabled(False)
@@ -896,12 +959,28 @@ class ImprovePage(Page):
         self.mem_lab.setText("")
         mb = A_mb(pack)
         self.bars.set_rows([(n, mb, modelos.MODELOS[n].memoria_mb, st) for n, st, _ in modelos.compatibilidad(mb)])
-        self.notes.setHtml(f"<p style='color:{C['mut']}'>Elige el teclado destino y pulsa «Mejorar». "
-                           "Nada se guarda hasta que pulses «Guardar».</p>")
+        import contenido
+        es_kit = bool(pack.voices) and contenido.es_kit(pack.voices[0])
+        for k, cb in self.chk.items():
+            cb.setEnabled(es_kit)
+        for w in (self.inten, self.sala, self.capas):
+            w.setEnabled(es_kit)
+        if es_kit:
+            self.notes.setHtml(f"<p style='color:{C['mut']}'>Elige el teclado destino y pulsa «Mejorar». "
+                               "Nada se guarda hasta que pulses «Guardar».</p>")
+        else:
+            self.notes.setHtml(f"<p style='color:{C['gold']}'>«{pack.voices[0].name if pack.voices else ''}» es un sonido, "
+                               "no un kit de batería: aquí solo se puede <b>comprimir</b> (la mejora por pieza es para baterías). "
+                               "Elige «Sin pérdida» para que suene exactamente igual.</p>")
 
     def _opts(self):
         return Mj.OpcionesMejora(modelo=self.modelo.currentText(), intensidad=self.inten.value() / 100,
-                                 capas=["auto", "0", "2", "3"][self.capas.currentIndex()], sala=self.sala.value() / 100,
+                                 capas=["auto", "0", "2", "3", "4"][self.capas.currentIndex()], sala=self.sala.value() / 100,
+                                 compactar=["sin_perdida", "", "suave", "media", "fuerte"][self.compactar.currentIndex()],
+                                 recortar_inicio=self.chk_inicio.isChecked(),
+                                 # capas elegidas a mano: se permite usar hasta un tercio de la memoria del teclado
+                                 presupuesto_mb=(None if self.capas.currentIndex() == 0
+                                                 else modelos.MODELOS[self.modelo.currentText()].memoria_mb / 3),
                                  **{k: cb.isChecked() for k, cb in self.chk.items()})
 
     def preview(self):
@@ -974,7 +1053,7 @@ class ImprovePage(Page):
                                              "Yamaha Expansion Manager (*.ppf)")
         if not out:
             return
-        if os.path.abspath(out) == os.path.abspath(src):
+        if mismo_archivo(out, src):
             self.ctx.toast("Por seguridad no se sobrescribe el archivo original.", "AVISO")
             return
         pack.path = out

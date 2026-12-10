@@ -1,7 +1,7 @@
 /* PPF Tester · web app para el móvil (iOS, Android y PC). */
 import { Audio, Secuenciador, ritmoComoEstilo, tipo } from "./audio.js?v=1";
 
-const VERSION = "1";
+const VERSION = "6";
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const audio = new Audio();
@@ -93,12 +93,21 @@ $("#f-ppf").addEventListener("change", (e) => {
 });
 async function abrirArchivoKit(f) {
   try {
+    estilo = null;
     await conCarga("Abriendo " + f.name + "…", async () => {
       const info = JSON.parse(await py("abrir_kit", await f.arrayBuffer(), f.name));
       await cargarVoz(info);
     });
-    toast(`«${kit.nombre}» listo para tocar`);
-    ir("pads");
+    const c = kit.contenido;
+    // si el pack trae estilos, el primero queda listo para probar
+    if (c.estilos.length) await abrirEstiloPack(c.estilos[0].indice, false);
+    else pintarEstiloVacio();
+    const tocables = c.voces.filter((v) => v.reproducible && v.muestras);
+    if (tocables.length > 1) elegirAlAbrir();
+    else {
+      toast(`«${kit.nombre}» listo para tocar` + (c.estilos.length ? ` · ${c.estilos.length} estilo(s) del pack cargado(s)` : ""));
+      ir("pads");
+    }
   } catch (err) {
     toast(err.message, "ERROR", 6000);
   }
@@ -107,6 +116,7 @@ async function abrirArchivoKit(f) {
 async function cargarVoz(info) {
   pararTodo();
   kit = info;
+  if (!info.hay_mejorado) { $("#m-res").hidden = true; mejora = null; }
   progreso("Preparando los sonidos como en el PSR…", 70);
   const plan = JSON.parse(await py("plan_banco"));
   const pedidos = plan.flatMap((p) => p.capas.map((c) => [p.nota, c[2]]));
@@ -116,8 +126,11 @@ async function cargarVoz(info) {
   const [rev, rit] = await Promise.all([py("revisar"), py("ritmos")]);
   ritmos = JSON.parse(rit);
   pintarKit(JSON.parse(rev));
+  pintarContenido();
   pintarPads();
+  pintarMiniPads();
   pintarRitmos();
+  $$("#m-ab button").forEach((b) => b.classList.toggle("on", b.dataset.v === (kit.version || "original")));
   if (estilo) {
     estilo = JSON.parse(await py("estilo_json"));
     pintarEstilo();
@@ -132,7 +145,7 @@ function pintarKit(rev) {
   $("#k-mb").textContent = kit.mb.toFixed(1) + " MB";
   $("#k-notas").textContent = kit.notas.length;
   const sel = $("#sel-voz");
-  $("#fila-voz").hidden = kit.voces.length < 2;
+  $("#fila-voz").hidden = true;   // la lista «Contenido del pack» sirve para elegir
   sel.innerHTML = kit.voces.map((v, i) => `<option value="${i}" ${i === kit.voz ? "selected" : ""}>${esc(v)}</option>`).join("");
   const ico = { OK: "check", AVISO: "alert", ERROR: "alert", INFO: "check" };
   $("#k-compat").innerHTML = rev.compat.map((c) => `<div class="item ${c.estado}">${icono(ico[c.estado] || "check")}
@@ -141,11 +154,139 @@ function pintarKit(rev) {
     ? rev.problemas.map((p) => `<div class="item ${p.nivel}">${icono(ico[p.nivel] || "alert")}<div>${esc(p.texto)}</div></div>`).join("")
     : `<div class="item OK">${icono("check")}<div>Sin problemas: el kit está en buen estado.</div></div>`;
 }
-$("#sel-voz").addEventListener("change", async (e) => {
+$("#sel-voz").addEventListener("change", (e) => cambiarVoz(+e.target.value));
+
+/* ------------------------------------------------------------------ contenido del pack */
+const CLASES = [
+  ["bateria", "Kits de batería", "kit"],
+  ["sonido", "Sonidos (voces con muestras)", "music"],
+  ["interna", "Usan sonidos internos del teclado", "piano"],
+];
+function pintarContenido() {
+  const c = kit.contenido;
+  $("#k-resumen").textContent = c.resumen;
+  let html = "";
+  for (const [clase, titulo, ic] of CLASES) {
+    const vs = c.voces.filter((v) => v.clase === clase);
+    if (!vs.length) continue;
+    html += `<details class="grupo-pack" ${clase !== "interna" ? "open" : ""}><summary>${icono(ic)}${titulo}<span class="n">${vs.length}</span></summary>`;
+    for (const v of vs) {
+      const det = (v.reproducible
+        ? (v.muestras ? `${v.rango} · ${v.muestras} muestras · ${v.mb.toFixed(2)} MB` : "Sin muestras propias")
+        : `Formato de teclados anteriores · ${v.muestras} muestras · ${v.mb.toFixed(2)} MB`)
+        + (v.faltan ? ` · faltan ${v.faltan} (en otros packs)` : "");
+      const puede = v.reproducible && v.muestras > 0;
+      const activa = v.indice === kit.voz;
+      html += `<div class="voz ${activa ? "activa" : ""}"><div class="crece"><b>${esc(v.nombre)}</b><span>${esc(det)}</span></div>
+        ${puede ? `<button class="b ${activa ? "prim" : ""}" data-voz="${v.indice}">${icono("play")}${activa ? "Sonando" : "Tocar"}</button>` : ""}</div>`;
+    }
+    html += "</details>";
+  }
+  const extras = [["Estilos", c.estilos, "style"], ["Registros", c.registros, "kit"], ["Otros archivos", c.otros, "kit"]];
+  for (const [titulo, lista] of extras) {
+    if (!lista.length) continue;
+    html += `<details class="grupo-pack" open><summary>${icono(titulo === "Estilos" ? "music" : "folder")}${titulo}<span class="n">${lista.length}</span></summary>`;
+    for (const e of lista) {
+      html += `<div class="voz"><div class="crece"><b>${esc(e.nombre)}</b><span>${esc(e.ext)} · ${e.kb.toFixed(0)} KB</span></div>
+        ${e.ext === "sty" ? `<button class="b" data-sty="${e.indice}">${icono("music")}Probar</button>` : ""}</div>`;
+    }
+    html += "</details>";
+  }
+  $("#k-contenido").innerHTML = html;
+  $$("#k-contenido [data-voz]").forEach((b) => b.addEventListener("click", () => cambiarVoz(+b.dataset.voz, true)));
+  $$("#k-contenido [data-sty]").forEach((b) => b.addEventListener("click", () => abrirEstiloPack(+b.dataset.sty)));
+  // estilos del pack, también en la pestaña Estilos
+  const ep = $("#e-pack");
+  ep.hidden = !c.estilos.length;
+  ep.innerHTML = c.estilos.length ? `<span class="cap">Estilos incluidos en el pack</span>` +
+    c.estilos.map((e) => `<button class="b" data-sty="${e.indice}">${icono("music")}${esc(e.nombre)}</button>`).join("") : "";
+  $$("#e-pack [data-sty]").forEach((b) => b.addEventListener("click", () => abrirEstiloPack(+b.dataset.sty)));
+  $("#pads-voz").textContent = kit.voces[kit.voz];
+  $("#kitnom").textContent = kit.voces.length > 1 ? `${kit.nombre} · ${kit.voces[kit.voz]}` : kit.nombre;
+  const mv = $("#m-voz");
+  mv.hidden = kit.es_kit;
+  mv.innerHTML = kit.es_kit ? "" : `<b>«${esc(kit.voces[kit.voz])}» es un sonido, no un kit.</b> Aquí solo se puede comprimir: la mejora por pieza es para baterías. Con «Sin pérdida» suena exactamente igual.`;
+}
+
+async function cambiarVoz(i, irAPads = false) {
   try {
-    await conCarga("Cambiando de voz…", async () => cargarVoz(JSON.parse(await py("elegir_voz", +e.target.value))));
-  } catch (err) { toast(err.message, "ERROR"); }
-});
+    await conCarga("Preparando «" + kit.voces[i] + "»…", async () => cargarVoz(JSON.parse(await py("elegir_voz", i))));
+    if (irAPads) ir("pads");
+  } catch (err) { toast(err.message, "ERROR", 7000); }
+}
+
+/* Al abrir un pack con varios kits y sonidos: elegir con cuál trabajar */
+function elegirAlAbrir() {
+  const c = kit.contenido;
+  let sel = kit.voz;
+  $("#elegir-res").textContent = c.resumen;
+  const grupos = [["bateria", "Kits de batería"], ["sonido", "Sonidos"], ["interna", "Usan sonidos internos del teclado"]];
+  let html = "";
+  for (const [clase, tit] of grupos) {
+    const vs = c.voces.filter((v) => v.clase === clase);
+    if (!vs.length) continue;
+    html += `<span class="cap">${tit} (${vs.length})</span>`;
+    for (const v of vs) {
+      const ok = v.reproducible && v.muestras;
+      const det = (ok ? `${v.rango} · ${v.muestras} muestras · ${v.mb.toFixed(2)} MB`
+        : v.muestras ? "Formato de teclados anteriores: la app aún no la toca" : "Sin muestras propias")
+        + (v.faltan ? ` · faltan ${v.faltan}` : "");
+      html += `<button class="opcion ${v.indice === sel ? "on" : ""}" data-i="${v.indice}" ${ok ? "" : "disabled"}>
+        <div class="crece"><b>${esc(v.nombre)}</b><span>${esc(det)}</span></div></button>`;
+    }
+  }
+  if (c.estilos.length) {
+    html += `<span class="cap">Estilos (${c.estilos.length}) · ya cargados en la pestaña Estilos</span>` +
+      c.estilos.map((e) => `<div class="mut chico">· ${esc(e.nombre)}</div>`).join("");
+  }
+  $("#elegir-lista").innerHTML = html;
+  const ok = $("#elegir-ok");
+  const textoOk = () => { ok.innerHTML = `${icono("play")}<span>Trabajar con «${esc(c.voces.find((v) => v.indice === sel).nombre)}»</span>`; };
+  textoOk();
+  $$("#elegir-lista .opcion").forEach((b) => b.addEventListener("click", () => {
+    sel = +b.dataset.i;
+    $$("#elegir-lista .opcion").forEach((x) => x.classList.toggle("on", x === b));
+    textoOk();
+  }));
+  ok.onclick = async () => {
+    $("#elegir").hidden = true;
+    if (sel !== kit.voz) await cambiarVoz(sel);
+    ir(kit.es_kit && estilo ? "estilo" : "pads");
+    toast(`Trabajando con «${kit.voces[kit.voz]}»`);
+  };
+  $("#elegir").hidden = false;
+}
+
+async function abrirEstiloPack(indice, irA = true) {
+  try {
+    if (!kit.es_kit) {
+      const k = kit.contenido.voces.find((v) => v.clase === "bateria" && v.reproducible);
+      if (k) await conCarga("Cargando el kit de batería…", async () => cargarVoz(JSON.parse(await py("elegir_voz", k.indice))));
+    }
+    await conCarga("Leyendo el estilo…", async () => { estilo = JSON.parse(await py("abrir_estilo_pack", indice)); });
+    pararEstilo();
+    introSel = null;
+    mainSel = estilo.orden.find((s) => tipo(s) === "main") || null;
+    $("#e-tempo").value = Math.round(estilo.tempo);
+    pintarEstilo();
+    pintarRitmos();
+    if (irA) {
+      ir("estilo");
+      toast(`Estilo «${estilo.nombre}» del pack cargado`);
+    }
+  } catch (err) { toast(err.message, "ERROR", 6000); }
+}
+
+function pintarEstiloVacio() {
+  pararEstilo();
+  $("#e-nombre").textContent = "Ningún estilo cargado";
+  $("#e-datos").textContent = "Carga un estilo de tu PSR para oír su batería con este kit.";
+  $("#e-falta").hidden = true;
+  $("#b-start").disabled = true;
+  $$(".sb").forEach((b) => { b.disabled = true; b.classList.remove("on", "sel"); });
+  $("#d-sty").checked = false;
+  $("#d-sty").disabled = true;
+}
 
 /* ------------------------------------------------------------------ pads */
 const pads = new Map();
@@ -182,6 +323,146 @@ audio.alGolpe = (nota, vel, cuando) => {
     requestAnimationFrame(() => { d.classList.remove("golpe"); d.style.setProperty("--brillo", 0); });
   }, espera);
 };
+
+/* ------------------------------------------------------------------ mejorar y compactar */
+let mejora = null;
+let opcionesMejora = null;
+const COMPACTAR_NOTA = {
+  sin_perdida: "Recomendado: quita solo el silencio digital del final (no se oye) y une las muestras repetidas. Suena exactamente igual.",
+  "": "Sin comprimir: ocupa lo mismo (más las capas nuevas, si se añaden).",
+  suave: "Además recorta lo casi inaudible del final de cada golpe de batería.",
+  media: "Recomendado: colas más cortas en bombo, caja y toms; los platos siguen sonando completos.",
+  fuerte: "Máximo ahorro: acorta también platos y colas largas. Ideal para el S670.",
+};
+async function cargarOpcionesMejora() {
+  if (opcionesMejora) return;
+  opcionesMejora = JSON.parse(await py("plantillas"));
+  const guard = JSON.parse(localStorage.getItem("ppf-mejora") || "{}");
+  $("#m-modelo").innerHTML = opcionesMejora.modelos.map((m) => `<option>${esc(m)}</option>`).join("");
+  $("#m-plantilla").innerHTML = opcionesMejora.plantillas.map((p) => `<option>${esc(p)}</option>`).join("");
+  $("#m-modelo").value = guard.modelo || opcionesMejora.modelos[0];
+  $("#m-plantilla").value = guard.plantilla || "Worship moderno";
+  if (guard.compactar !== undefined) $$("#m-compactar button").forEach((b) => b.classList.toggle("on", b.dataset.v === guard.compactar));
+  if (guard.capas) $("#m-capas").checked = guard.capas !== "0";
+  notasMejora();
+}
+function notasMejora() {
+  if (!opcionesMejora) return;
+  $("#m-modelo-n").textContent = opcionesMejora.notas[$("#m-modelo").value] || "";
+  $("#m-compactar-n").textContent = COMPACTAR_NOTA[$("#m-compactar .on").dataset.v];
+}
+$("#m-modelo").addEventListener("change", notasMejora);
+$$("#m-compactar button").forEach((b) => b.addEventListener("click", () => {
+  $$("#m-compactar button").forEach((x) => x.classList.toggle("on", x === b));
+  notasMejora();
+}));
+$$(".tabs button").forEach((b) => b.addEventListener("click", () => {
+  if (b.dataset.v === "mejorar") cargarOpcionesMejora().catch(() => {});
+}));
+
+$("#b-mejorar").addEventListener("click", async () => {
+  if (!kit) return toast("Abre un kit primero.", "AVISO");
+  const op = {
+    modelo: $("#m-modelo").value,
+    plantilla: $("#m-plantilla").value,
+    compactar: $("#m-compactar .on").dataset.v,
+    capas: $("#m-capas").checked ? "auto" : "0",
+  };
+  localStorage.setItem("ppf-mejora", JSON.stringify(op));
+  try {
+    await conCarga("Mejorando el kit… (puede tardar unos segundos)", async () => {
+      const res = JSON.parse(await py("mejorar_kit", JSON.stringify(op)));
+      progreso("Preparando los sonidos del kit mejorado…", 80);
+      await cargarVoz(JSON.parse(await py("usar_version", "mejorado")));
+      mejora = res;
+    });
+    pintarMejora();
+    toast("Kit mejorado: compáralo con el original");
+  } catch (err) { toast(err.message, "ERROR", 7000); }
+});
+
+$("#b-ajustar").addEventListener("click", async () => {
+  if (!kit) return toast("Abre un pack primero.", "AVISO");
+  await cargarOpcionesMejora().catch(() => {});
+  const modelo = $("#m-modelo").value;
+  try {
+    await conCarga(`Ajustando el pack a ${modelo}… (puede tardar un poco)`, async () => {
+      const res = JSON.parse(await py("ajustar_pack", modelo));
+      progreso("Preparando los sonidos…", 85);
+      await cargarVoz(JSON.parse(await py("usar_version", "mejorado")));
+      mejora = res;
+    });
+    pintarMejora();
+    toast(mejora.cabe ? `Listo: ${mejora.mb1.toFixed(1)} MB, entra en ${modelo}` : "Ni así cabe: habría que quitar alguna voz", mejora.cabe ? "OK" : "AVISO", 6000);
+  } catch (err) { toast(err.message, "ERROR", 7000); }
+});
+
+function pintarMejora() {
+  const m = mejora;
+  $("#m-res").hidden = false;
+  $("#m-mb0").textContent = m.mb0.toFixed(2) + " MB";
+  $("#m-mb1").textContent = m.mb1.toFixed(2) + " MB";
+  const d = m.mb0 ? (1 - m.mb1 / m.mb0) * 100 : 0;
+  $("#m-ahorro").textContent = d >= 0.5 ? `Ocupa un ${d.toFixed(0)} % menos en el teclado`
+    : d <= -0.5 ? `Ocupa un ${(-d).toFixed(0)} % más (capas de velocidad nuevas)` : "Ocupa lo mismo";
+  $("#m-guardado").textContent = "";
+  const ico = { OK: "check", AVISO: "alert", ERROR: "alert" };
+  $("#m-compat").innerHTML = m.compat.map((c) => `<div class="item ${c.estado}">${icono(ico[c.estado])}<div><b>${esc(c.modelo)}</b><div class="det">${esc(c.texto)}</div></div></div>`).join("");
+  $("#m-cambios").innerHTML = m.filas.filter((f) => f.cambios.length).map((f) =>
+    `<div class="item INFO">${icono("wand")}<div><b>${esc(f.nombre)}</b> <span class="mut chico">${esc(f.tipo)}</span><ul>${f.cambios.map((c) => `<li>${esc(c)}</li>`).join("")}</ul></div></div>`).join("")
+    + m.avisos.map((a) => `<div class="item AVISO">${icono("alert")}<div>${esc(a)}</div></div>`).join("");
+  $("#m-res").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+$$("#m-ab button").forEach((b) => b.addEventListener("click", async () => {
+  if (!mejora || b.classList.contains("on")) return;
+  try {
+    await conCarga(b.dataset.v === "mejorado" ? "Cargando el kit mejorado…" : "Cargando el original…",
+      async () => cargarVoz(JSON.parse(await py("usar_version", b.dataset.v))));
+  } catch (err) { toast(err.message, "ERROR"); }
+}));
+
+function pintarMiniPads() {
+  const g = $("#m-pads");
+  g.innerHTML = "";
+  for (const n of kit.notas.filter((x) => audio.banco.has(x.nota)).slice(0, 8)) {
+    const d = document.createElement("div");
+    d.className = "pad";
+    d.innerHTML = `<b>${esc(n.nombre)}</b>`;
+    d.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      audio.iniciar();
+      const r = d.getBoundingClientRect();
+      audio.golpe(n.nota, 35 + Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) * 92);
+    });
+    g.appendChild(d);
+  }
+}
+
+$("#b-guardar").addEventListener("click", async () => {
+  try {
+    const r = await py("guardar_mejorado");
+    const base = (kit.archivo || kit.nombre).replace(/\.ppf$/i, "").replace(/[^\w\- ]+/g, "").trim() || "kit";
+    const nombre = `${base}${mejora.sufijo}.ppf`;
+    const archivo = new File([r.data], nombre, { type: "application/octet-stream" });
+    if (navigator.canShare && navigator.canShare({ files: [archivo] })) {
+      try {
+        await navigator.share({ files: [archivo], title: nombre });
+        $("#m-guardado").textContent = "Listo: " + nombre;
+        return;
+      } catch (e) { if (e.name === "AbortError") return; }
+    }
+    const url = URL.createObjectURL(archivo);
+    const enlace = document.createElement("a");
+    enlace.href = url;
+    enlace.download = nombre;
+    document.body.appendChild(enlace);
+    enlace.click();
+    enlace.parentNode.removeChild(enlace);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    $("#m-guardado").textContent = "Descargado: " + nombre + ". Pásalo al PC y ábrelo en Expansion Manager para instalarlo.";
+  } catch (err) { toast(err.message, "ERROR"); }
+});
 
 let secRitmo = null;
 function pintarRitmos() {
@@ -301,6 +582,15 @@ function pintarEstilo() {
   }
   $("#e-tempo-v").textContent = $("#e-tempo").value;
   $("#b-start").disabled = !mainSel;
+  if (!kit.es_kit) {
+    // un estilo se prueba con la batería: con un piano o un saxo no tiene sentido
+    const k = kit.contenido.voces.find((v) => v.clase === "bateria" && v.reproducible);
+    box.hidden = false;
+    box.className = "falta";
+    box.innerHTML = `Estás trabajando con un sonido. ${k ? `<button class="b" id="e-al-kit">${icono("kit")}Usar «${esc(k.nombre)}»</button>` : "Este pack no trae kit de batería."}`;
+    if (k) $("#e-al-kit").onclick = async () => { await cambiarVoz(k.indice); ir("estilo"); };
+    $("#b-start").disabled = true;
+  }
   $("#d-sty").disabled = false;
   $("#d-sty").checked = true;
   $("#d-sty-t").textContent = `Estilo «${estilo.nombre}»: Intro, cada Main con su Fill y Ending`;

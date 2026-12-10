@@ -24,7 +24,7 @@ import numpy as np
 import analisis as A
 import correccion as C
 import reporte as R
-from ppf_format import load_pack, note_name, parse_note
+from ppf_format import load_pack, mismo_archivo, note_name, parse_note
 
 if sys.platform == "win32":
     try:
@@ -140,7 +140,7 @@ def cmd_corregir(a):
         print("No hay nada que corregir con las opciones elegidas.")
         return
     out = a.salida or default_out(a.archivo, "_corregido.ppf")
-    if os.path.abspath(out) == os.path.abspath(a.archivo):
+    if mismo_archivo(out, a.archivo):
         sys.exit("Por seguridad no se sobreescribe el archivo original. Elige otro nombre con --salida.")
     pack.save(out)
     # verificacion: volver a leer lo guardado
@@ -163,6 +163,39 @@ def cmd_corregir(a):
     print("Ábrelo en Yamaha Expansion Manager, escúchalo y luego exporta el archivo de instalación para tu teclado.")
 
 
+def _protegidas(rutas) -> set:
+    """Muestras que usan otros packs (los que se instalan junto a este): no se deben cambiar."""
+    from ppf_format import referencias
+    out = set()
+    for r_ in rutas or []:
+        q = load_pack(r_)
+        for res in q.resources:
+            if res.ext == "uvf":
+                out |= referencias((res.get(b"FBIN") or b"").decode("utf-8", "replace"))
+    return out
+
+
+def cmd_compactar(a):
+    import compactar as K
+    import modelos
+    pack = load_pack(a.archivo)
+    prot = _protegidas(a.proteger)
+    if prot:
+        print(f"Protegidas {len(prot & set(pack.waves))} muestras que también usan los otros packs.")
+    cambios, mb0, mb1 = K.compactar(pack, K.OpcionesCompactar(a.nivel, proteger=prot), log=print)
+    out = a.salida or default_out(a.archivo, "_compacto.ppf")
+    if mismo_archivo(out, a.archivo):
+        sys.exit("Por seguridad no se sobreescribe el archivo original.")
+    pack.save(out)
+    if load_pack(out).errors:
+        sys.exit("El archivo compactado no pasó la verificación.")
+    for nombre, txt in cambios:
+        print(f"  {nombre:<20} {txt}")
+    print(f"\nAudio: {mb0:.2f} → {mb1:.2f} MB (−{(1 - mb1 / mb0) * 100 if mb0 else 0:.0f} %)  ·  {out}")
+    for nombre, est, txt in modelos.compatibilidad(mb1):
+        print(f"  {c(est, est):<6} {nombre}: {txt}")
+
+
 def cmd_mejorar(a):
     import mejora as Mj
     import modelos
@@ -171,10 +204,10 @@ def cmd_mejorar(a):
     if modelo not in modelos.MODELOS:
         sys.exit("Modelo desconocido. Usa: " + ", ".join(modelos.MODELOS))
     op = Mj.OpcionesMejora(modelo=modelo, intensidad=a.intensidad / 100, capas=a.capas,
-                           abrir_filtro=not a.sin_filtro)
+                           abrir_filtro=not a.sin_filtro, compactar=a.compactar or "")
     filas, avisos, mb0, mb1 = Mj.mejorar(pack, op, log=print)
     out = a.salida or default_out(a.archivo, f"_PRO_{modelo[4:]}.ppf")
-    if os.path.abspath(out) == os.path.abspath(a.archivo):
+    if mismo_archivo(out, a.archivo):
         sys.exit("Por seguridad no se sobreescribe el archivo original.")
     pack.save(out)
     chk = load_pack(out)
@@ -228,6 +261,90 @@ def cmd_mejorar_carpeta(a):
     for f, r in Mj.mejorar_carpeta(a.carpeta, salida, op, log=print):
         print(f"  {f}: {r}")
     print(f"\nGuardados en: {salida}")
+
+
+def cmd_ajustar(a):
+    import ajustar as AJ
+    import modelos
+    modelo = a.modelo if a.modelo.startswith("PSR-") else "PSR-" + a.modelo.upper()
+    if modelo not in modelos.MODELOS:
+        sys.exit("Modelo desconocido. Usa: " + ", ".join(modelos.MODELOS))
+    pack = load_pack(a.archivo)
+    r = AJ.ajustar(pack, modelos.MODELOS[modelo].memoria_mb, log=print, proteger=_protegidas(a.proteger))
+    print()
+    print(AJ.texto(r))
+    if not r.cabe:
+        sys.exit("No cabe ni con todos los pasos: habría que quitar alguna voz.")
+    out = a.salida or default_out(a.archivo, f"_{modelo[4:]}.ppf")
+    if mismo_archivo(out, a.archivo):
+        sys.exit("Por seguridad no se sobreescribe el archivo original.")
+    pack.save(out)
+    if load_pack(out).errors:
+        sys.exit("El archivo ajustado no pasó la verificación.")
+    print(f"\nGuardado: {out}")
+
+
+def cmd_midi_estilo(a):
+    import crear_estilo as CE
+    with open(a.entrada, "rb") as f:
+        m = CE.leer_midi(f.read(), os.path.splitext(os.path.basename(a.entrada))[0])
+    partes = CE.asignar_partes(m)
+    secs, fijos = CE.propuesta_cancion(m, partes)
+    for txt in (a.secciones or "").split(";"):          # «Main A=18,61; Fill In AA=42»
+        if "=" in txt:
+            nom, comp = (x.strip() for x in txt.split("=", 1))
+            if nom not in CE.SECCIONES:
+                sys.exit(f"Sección desconocida: {nom}. Usa: " + ", ".join(CE.SECCIONES))
+            if comp:
+                secs[nom] = CE.leer_compases(comp)
+                fijos.pop(nom, None)
+            else:
+                secs.pop(nom, None)
+    print(f"{m.nombre}: {m.tempo:g} BPM, {m.compases} compases")
+    for ch, p_ in sorted(m.pistas.items()):
+        print(f"  canal {ch + 1:>2} {p_.instrumento:<22} → {CE.NOMBRE_PARTE.get(partes[ch], 'no se usa')}")
+    out = a.salida or os.path.splitext(a.entrada)[0] + ".sty"
+    r = CE.crear(m, partes, secs, out, nombre=a.nombre or m.nombre, tempo=a.bpm, acordes=fijos)
+    for sec, (_a, _b, ac, barras) in r.secciones.items():
+        print(f"  {sec:<11} compases {CE.texto_compases(barras):<12} acorde {ac}")
+    for x in r.avisos:
+        print("  " + x)
+    print(f"\nEstilo: {out}")
+
+
+def cmd_registros(a):
+    import registros as RG
+    pack = load_pack(a.archivo)
+    probs = RG.revisar(pack)
+    if not RG.rutas(b"".join(r.get(b"FBIN") or b"" for r in pack.resources if r.ext.lower() == "rgt")):
+        print("El pack no trae registros (.RGT).")
+    elif not probs:
+        print("Los registros encuentran todas sus voces y estilos.")
+    for pr in probs:
+        print(f"  ✗ {pr.ruta.texto}\n      {pr.causa}" + (f"\n      arreglo: {pr.arreglo}" if pr.arreglo else ""))
+    if a.extraer:
+        os.makedirs(a.extraer, exist_ok=True)
+        for nombre, data in RG.extraer(pack):
+            ruta = os.path.join(a.extraer, nombre)
+            with open(ruta, "wb") as f:
+                f.write(data)
+            print(f"Registro suelto: {ruta}")
+    if a.reparar and probs:
+        hechos = RG.reparar(pack)
+        out = a.salida or default_out(a.archivo, "_registros.ppf")
+        if mismo_archivo(out, a.archivo):
+            sys.exit("Por seguridad no se sobreescribe el archivo original.")
+        pack.save(out)
+        if load_pack(out).errors:
+            sys.exit("El archivo reparado no pasó la verificación.")
+        for h in hechos:
+            print("  ✓ " + h)
+        print(f"Guardado: {out} · problemas que quedan: {len(RG.revisar(load_pack(out)))}")
+
+
+def cmd_contenido(a):
+    import contenido
+    print(contenido.texto(contenido.analizar(load_pack(a.archivo))))
 
 
 def cmd_compat(a):
@@ -440,8 +557,17 @@ def main(argv=None):
     s.add_argument("--intensidad", type=float, default=100, help="0-150 (%%)")
     s.add_argument("--capas", default="auto", choices=["auto", "0", "2", "3"])
     s.add_argument("--sin-filtro", action="store_true", help="No abrir el filtro paso-bajo de la voz")
+    s.add_argument("--compactar", choices=["suave", "media", "fuerte"], help="Recortar colas y unir muestras repetidas")
     s.add_argument("--salida")
     s.set_defaults(f=cmd_mejorar)
+
+    s = sub.add_parser("compactar", help="Reduce la memoria del kit: recorta colas y une muestras repetidas.")
+    s.add_argument("archivo")
+    s.add_argument("--nivel", default="sin_perdida", choices=["sin_perdida", "suave", "media", "fuerte"])
+    s.add_argument("--proteger", nargs="*", metavar="OTRO.ppf",
+                   help="Packs que instalas junto a este: no se cambian las muestras que también usan ellos")
+    s.add_argument("--salida")
+    s.set_defaults(f=cmd_compactar)
 
     s = sub.add_parser("importar", help="Crea un kit .ppf desde una carpeta de WAV.")
     s.add_argument("carpeta")
@@ -454,6 +580,33 @@ def main(argv=None):
     s.add_argument("--sin-nivel", action="store_true", help="No ajustar el nivel de referencia por pieza")
     s.add_argument("--salida")
     s.set_defaults(f=cmd_importar)
+
+    s = sub.add_parser("ajustar", help="Reduce todo el pack hasta que quepa en la memoria del teclado (sin quitar voces).")
+    s.add_argument("archivo")
+    s.add_argument("--modelo", default="S670", help="S670, S770, S775, S970 o S975")
+    s.add_argument("--proteger", nargs="*", metavar="OTRO.ppf",
+                   help="Packs que instalas junto a este: no se cambian las muestras que también usan ellos")
+    s.add_argument("--salida")
+    s.set_defaults(f=cmd_ajustar)
+
+    s = sub.add_parser("midi-estilo", help="Convierte un MIDI en un estilo .sty (SFF1) que sigue los acordes.")
+    s.add_argument("entrada", help="Archivo .mid")
+    s.add_argument("--secciones", help="Cambiar secciones, compases desde 1: «Main A=18,61; Intro B=9-12; Fill In DD=»")
+    s.add_argument("--nombre")
+    s.add_argument("--bpm", type=float)
+    s.add_argument("--salida")
+    s.set_defaults(f=cmd_midi_estilo)
+
+    s = sub.add_parser("registros", help="Comprueba que los registros (.RGT) del pack encuentran sus voces; los repara y extrae.")
+    s.add_argument("archivo")
+    s.add_argument("--reparar", action="store_true", help="Ajusta título, nombres e íconos del pack para que los registros funcionen")
+    s.add_argument("--extraer", metavar="CARPETA", help="Guarda los registros sueltos (.RGT) en esa carpeta")
+    s.add_argument("--salida")
+    s.set_defaults(f=cmd_registros)
+
+    s = sub.add_parser("contenido", help="Qué trae el pack: kits de batería, sonidos, estilos y registros.")
+    s.add_argument("archivo")
+    s.set_defaults(f=cmd_contenido)
 
     s = sub.add_parser("compat", help="Compatibilidad del pack con cada modelo de la serie S.")
     s.add_argument("archivo")

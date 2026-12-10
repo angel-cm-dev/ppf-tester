@@ -6,7 +6,7 @@ import os
 
 import numpy as np
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox,
                                QStackedWidget, QVBoxLayout, QWidget)
@@ -914,6 +914,79 @@ class LivePage(Page):
         super().hideEvent(e)
 
 
+# ==================================================================== elegir kit o sonido del pack
+class ElegirVoz(QDialog):
+    """Al abrir un pack con varios kits y sonidos: con cuál trabajar (sin mezclarlos)."""
+
+    def __init__(self, ctx, cont, defecto: int):
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem
+        import contenido
+        super().__init__(ctx)
+        self.setWindowTitle("¿Con qué quieres trabajar?")
+        self.resize(560, 560)
+        self.indice = defecto
+        l = vbox(self, 22, 12)
+        t = QLabel(f"<b style='font-size:13pt'>Este pack trae {contenido.resumen(cont)}</b>")
+        t.setWordWrap(True)
+        l.addWidget(t)
+        n = QLabel("Elige un kit de batería o un sonido. Todas las páginas (Muestras, Escuchar, Mejorar…) trabajarán "
+                   "solo con él. Puedes cambiarlo cuando quieras arriba, en «Trabajando con».")
+        n.setObjectName("Mut")
+        n.setWordWrap(True)
+        l.addWidget(n)
+        self.lista = QListWidget()
+        self.lista.setStyleSheet("QListWidget::item { padding: 7px 6px; }")
+        titulos = (("bateria", "KITS DE BATERÍA"), ("sonido", "SONIDOS"), ("interna", "USAN SONIDOS INTERNOS DEL TECLADO"))
+        for clase, tit in titulos:
+            vs = [v for v in cont.voces if v.clase == clase]
+            if not vs:
+                continue
+            h = QListWidgetItem(f"{tit}  ({len(vs)})")
+            h.setFlags(Qt.ItemFlag.NoItemFlags)
+            h.setForeground(QColor(C["gold"]))
+            self.lista.addItem(h)
+            for v in vs:
+                if v.reproducible and v.muestras:
+                    det = f"{v.rango} · {v.muestras} muestras · {v.mb:.2f} MB" + (f" · faltan {v.faltan} (en otros packs)" if v.faltan else "")
+                elif v.muestras:
+                    det = "formato de teclados anteriores: el teclado la toca, la app aún no"
+                else:
+                    det = "sin muestras propias"
+                it = QListWidgetItem(f"   {v.nombre}    —  {det}")
+                it.setData(Qt.ItemDataRole.UserRole, v.indice)
+                if not (v.reproducible and v.muestras):
+                    it.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.lista.addItem(it)
+                if v.indice == defecto:
+                    self.lista.setCurrentItem(it)
+        if cont.estilos:
+            h = QListWidgetItem(f"ESTILOS  ({len(cont.estilos)}): se cargan solos en «Escuchar» y «En vivo»")
+            h.setFlags(Qt.ItemFlag.NoItemFlags)
+            h.setForeground(QColor(C["gold"]))
+            self.lista.addItem(h)
+            for e in cont.estilos:
+                it = QListWidgetItem(f"   {e.nombre}")
+                it.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.lista.addItem(it)
+        self.lista.itemDoubleClicked.connect(lambda it: it.data(Qt.ItemDataRole.UserRole) is not None and self.accept())
+        l.addWidget(self.lista, 1)
+        rb = hbox(None, 0, 8)
+        rb.addStretch(1)
+        b_ok = btn("Trabajar con este", "check", primary=True)
+        b_ok.clicked.connect(self.accept)
+        rb.addWidget(b_ok)
+        l.addLayout(rb)
+        from idioma import traducir_arbol
+        traducir_arbol(self)
+        dark_titlebar(self)
+
+    def accept(self):
+        it = self.lista.currentItem()
+        if it is not None and it.data(Qt.ItemDataRole.UserRole) is not None:
+            self.indice = it.data(Qt.ItemDataRole.UserRole)
+        super().accept()
+
+
 # ==================================================================== demo MP3
 def export_demo(ctx):
     import demo
@@ -1162,7 +1235,7 @@ class PsrWizard(QDialog):
 
     def _run(self):
         import midi_test as M
-        if not self.ctx.kits:
+        if not self.ctx.kit_activo:
             return
         try:
             port = int(self.cb_midi.currentText().split("]")[0].strip("["))
@@ -1171,7 +1244,7 @@ class PsrWizard(QDialog):
             return
         dev = int(self.cb_in.currentText().split("]")[0].strip("[")) if self.cb_in.currentText().startswith("[") else None
         ch = self.sp_ch.value()
-        kit = self.ctx.kits[0]
+        kit = self.ctx.kit_activo
         pack = self.ctx.pack
         wbn = {w.name: w for w in pack.waves.values()}
         self.b_run.setEnabled(False)
@@ -1224,7 +1297,7 @@ class PsrWizard(QDialog):
         out, _ = QFileDialog.getSaveFileName(self, "Informe", os.path.splitext(pack.path)[0] + "_prueba_psr.html", "HTML (*.html)")
         if not out:
             return
-        R.write_report(out, pack, self.ctx.kits, self.ctx.waves, midi_problems=self.res.get("probs", []),
+        R.write_report(out, pack, [self.ctx.kit_activo], self.ctx.ondas_activas, midi_problems=self.res.get("probs", []),
                        midi_hits=self.res.get("hits"), extra_title="(prueba en el PSR)")
         from qt_main import abrir_carpeta
         abrir_carpeta(out)
@@ -1272,3 +1345,250 @@ class PsrWizard(QDialog):
     def done(self, r):
         self.meter_timer.stop()
         super().done(r)
+
+
+# ==================================================================== MIDI -> estilo (.sty)
+class MidiEstiloPage(Page):
+    title = "MIDI a estilo"
+    subtitle = "Convierte un MIDI en un estilo (.sty) que sigue los acordes que tocas, para cualquier Yamaha (formato SFF1)."
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        import crear_estilo as CE
+        self.CE = CE
+        self.midi = None
+        self.path = ""
+        self.partes: dict = {}
+        self.acordes_fijos: dict = {}
+        root = vbox(self, 0, 12)
+        top = card()
+        tl = hbox(top, 16, 10)
+        tl.setContentsMargins(16, 10, 16, 10)
+        b_abrir = btn("Abrir MIDI…", "folder", primary=True)
+        b_abrir.clicked.connect(lambda: self.abrir())
+        tl.addWidget(b_abrir)
+        self.info = QLabel("Elige un MIDI: una canción completa o patrones con marcadores (Intro A, Main A, Fill In AA…).")
+        self.info.setObjectName("Mut")
+        self.info.setWordWrap(True)
+        tl.addWidget(self.info, 1)
+        tl.addWidget(QLabel("Nombre"))
+        self.e_nombre = QLineEdit()
+        self.e_nombre.setMaxLength(30)
+        self.e_nombre.setFixedWidth(170)
+        tl.addWidget(self.e_nombre)
+        tl.addWidget(QLabel("BPM"))
+        self.sp_bpm = QSpinBox()
+        self.sp_bpm.setRange(30, 300)
+        tl.addWidget(self.sp_bpm)
+        self.b_crear = btn("Crear estilo (.sty)", "save", primary=True)
+        self.b_crear.clicked.connect(lambda: self.crear())
+        self.b_crear.setEnabled(False)
+        tl.addWidget(self.b_crear)
+        self.b_oir = btn("Escuchar con acompañamiento", "music")
+        self.b_oir.setToolTip("Toca el estilo creado completo (bajo, acordes, pads…) y cambia de acorde")
+        self.b_oir.setEnabled(False)
+        self.b_oir.clicked.connect(self._oir)
+        tl.addWidget(self.b_oir)
+        root.addWidget(top)
+
+        body = hbox(None, 0, 12)
+        c1 = card()
+        l1 = vbox(c1, 14, 8)
+        l1.addWidget(caption("Pistas del MIDI → partes del estilo"))
+        self.t_partes = table(["Canal", "Instrumento", "Notas", "Parte del estilo"], [54, None, 60, 170])
+        l1.addWidget(self.t_partes, 1)
+        n = QLabel("Batería → Rhythm 2 · bajo → Bass · pianos y guitarras → Acordes · cuerdas y pads → Pad · "
+                   "solistas → Frase. «No usar» la deja fuera.")
+        n.setObjectName("Mut")
+        n.setWordWrap(True)
+        l1.addWidget(n)
+        body.addWidget(c1, 4)
+        c2 = card()
+        l2 = vbox(c2, 14, 8)
+        h2 = hbox(None, 0, 8)
+        h2.addWidget(caption("Secciones (compases, empezando en 1)"))
+        h2.addStretch(1)
+        b_auto = btn("Propuesta automática", "sparkle")
+        b_auto.setToolTip("Main en el acorde principal, de más suave a más lleno; Fills en los redobles;\n"
+                          "Break donde calla la batería; Intro al principio y Ending al final.")
+        b_auto.clicked.connect(self.proponer)
+        h2.addWidget(b_auto)
+        l2.addLayout(h2)
+        self.t_secs = table(["Sección", "Compases", "Acorde"], [100, None, 90])
+        self.t_secs.setEditTriggers(self.t_secs.EditTrigger.DoubleClicked | self.t_secs.EditTrigger.EditKeyPressed
+                                    | self.t_secs.EditTrigger.AnyKeyPressed)
+        self.t_secs.itemChanged.connect(self._sec_cambiada)
+        l2.addWidget(self.t_secs, 1)
+        n2 = QLabel("Doble clic en «Compases» para cambiarlos: «5-8» o «18, 61» (los sueltos se tocan seguidos). "
+                    "Para los Main elige compases que se queden en un mismo acorde: así el teclado los lleva a "
+                    "cualquier acorde que toques. Vacío = sin esa sección.")
+        n2.setObjectName("Mut")
+        n2.setWordWrap(True)
+        l2.addWidget(n2)
+        body.addWidget(c2, 5)
+        root.addLayout(body, 3)
+        c3 = card()
+        l3 = vbox(c3, 14, 6)
+        l3.addWidget(caption("Acorde de cada compás"))
+        self.mapa = text_view(70)
+        l3.addWidget(self.mapa)
+        root.addWidget(c3, 1)
+
+    def load(self, pack):
+        pass
+
+    def _oir(self):
+        from qt_estilos import abrir_acompanamiento
+        data, nombre = getattr(self, "_ultimo", (None, ""))
+        abrir_acompanamiento(self.ctx, data, nombre)
+
+    # ------------------------------------------------------------- MIDI
+    def abrir(self, path=None):
+        if not path:
+            d = self.ctx.settings.value("dir_midi", "")
+            path, _ = QFileDialog.getOpenFileName(self, "Elegir MIDI", d, "MIDI (*.mid *.midi *.kar *.MID);;Todos (*)")
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                m = self.CE.leer_midi(f.read(), os.path.splitext(os.path.basename(path))[0])
+        except (self.CE.ErrorMidi, OSError) as e:
+            self.ctx.toast(str(e), "ERROR")
+            return
+        self.ctx.settings.setValue("dir_midi", os.path.dirname(path))
+        self.midi, self.path = m, path
+        self.partes = self.CE.asignar_partes(m)
+        num, den = m.compas
+        marc = sum(1 for _, x in m.marcas if x in self.CE.SECCIONES)
+        self.info.setText(f"<b>{os.path.basename(path)}</b> · {m.tempo:g} BPM · {num}/{den} · {m.compases} compases · "
+                          f"{len(m.pistas)} pistas · " + (f"{marc} marcadores de sección" if marc else "canción completa"))
+        self.e_nombre.setText(m.nombre[:30])
+        self.sp_bpm.setValue(int(round(m.tempo)))
+        self._pintar_partes()
+        self.proponer()
+        self.b_crear.setEnabled(True)
+
+    def _pintar_partes(self):
+        t = self.t_partes
+        t.setRowCount(0)
+        for ch, p in sorted(self.midi.pistas.items()):
+            i = t.rowCount()
+            t.insertRow(i)
+            t.setItem(i, 0, cell(str(ch + 1), bold=True))
+            t.setItem(i, 1, cell(p.instrumento))
+            t.setItem(i, 2, cell(str(p.notas), "mut", Qt.AlignmentFlag.AlignRight))
+            cb = QComboBox()
+            cb.addItem("— No usar", None)
+            for k, nom in self.CE.NOMBRE_PARTE.items():
+                cb.addItem(nom, k)
+            cb.setCurrentIndex(max(0, cb.findData(self.partes.get(ch))))
+            cb.currentIndexChanged.connect(lambda _i, ch=ch, cb=cb: self._parte(ch, cb.currentData()))
+            t.setCellWidget(i, 3, cb)
+
+    def _parte(self, ch, parte):
+        if parte:
+            for otro, p in list(self.partes.items()):
+                if p == parte and otro != ch:
+                    self.partes[otro] = None          # cada parte, una sola pista
+        self.partes[ch] = parte
+        self._pintar_partes()
+        self._pintar_mapa()
+        self._recalcular_acordes()
+
+    # ------------------------------------------------------------- secciones
+    def proponer(self):
+        if not self.midi:
+            return
+        secs, self.acordes_fijos = self.CE.propuesta_cancion(self.midi, self.partes)
+        t = self.t_secs
+        t.blockSignals(True)
+        t.setRowCount(0)
+        for s in self.CE.SECCIONES:
+            i = t.rowCount()
+            t.insertRow(i)
+            it = cell(s, bold=True)
+            it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(i, 0, it)
+            t.setItem(i, 1, cell(self.CE.texto_compases(secs[s]) if s in secs else ""))
+            ac = cell("", "mut")
+            ac.setFlags(ac.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(i, 2, ac)
+        t.blockSignals(False)
+        self._recalcular_acordes()
+        self._pintar_mapa()
+
+    def _secciones(self) -> dict:
+        out = {}
+        for i in range(self.t_secs.rowCount()):
+            s = self.t_secs.item(i, 0).text()
+            txt = self.t_secs.item(i, 1).text().strip()
+            if txt:
+                barras = [c for c in self.CE.leer_compases(txt) if c < self.midi.compases]
+                if barras:
+                    out[s] = barras
+        return out
+
+    def _sec_cambiada(self, it):
+        if it.column() == 1:
+            self._recalcular_acordes()
+
+    def _recalcular_acordes(self):
+        if not self.midi:
+            return
+        t = self.t_secs
+        t.blockSignals(True)
+        for i in range(t.rowCount()):
+            s = t.item(i, 0).text()
+            txt = t.item(i, 1).text().strip()
+            try:
+                barras = [c for c in self.CE.leer_compases(txt) if c < self.midi.compases] if txt else []
+                ac = (self.acordes_fijos.get(s) or self.CE.acorde(self.midi, barras, None, self.partes)) if barras else None
+                t.item(i, 2).setText(self.CE.nombre_acorde(*ac) if ac else "")
+            except ValueError:
+                t.item(i, 2).setText("¿?")
+        t.blockSignals(False)
+
+    def _pintar_mapa(self):
+        if not self.midi:
+            return
+        ac = self.CE.acordes_por_compas(self.midi, self.partes)
+        self.mapa.setHtml("<p style='line-height:150%'>" + " &nbsp; ".join(
+            f"<span style='color:{C['mut']}'>{i + 1}</span>&nbsp;<b>{a}</b>" for i, a in enumerate(ac)) + "</p>")
+
+    # ------------------------------------------------------------- crear
+    def crear(self, out=None):
+        if not self.midi:
+            return None
+        try:
+            secs = self._secciones()
+        except ValueError as e:
+            self.ctx.toast(f"Revisa los compases: {e}", "AVISO")
+            return None
+        nombre = self.e_nombre.text().strip() or self.midi.nombre or "Estilo"
+        if not out:
+            base = os.path.join(os.path.dirname(self.path), nombre + ".sty")
+            out, _ = QFileDialog.getSaveFileName(self, "Guardar estilo", base, "Estilo Yamaha (*.sty)")
+        if not out:
+            return None
+        fijos = {s: v for s, v in self.acordes_fijos.items() if s in secs}
+        try:
+            r = self.CE.crear(self.midi, self.partes, secs, out, nombre=nombre,
+                              tempo=float(self.sp_bpm.value()), acordes=fijos)
+        except (self.CE.ErrorMidi, OSError) as e:
+            self.ctx.toast(str(e), "ERROR")
+            return None
+        # el estilo nuevo queda cargado para probar su batería en «Escuchar» y «En vivo»
+        try:
+            import estilos as E
+            from qt_estilos import _poner_estilo
+            _poner_estilo(self.ctx, E.leer(out), -1)
+            with open(out, "rb") as f:
+                self.ctx.estilo_bytes = f.read()
+            self._ultimo = (self.ctx.estilo_bytes, nombre)
+            self.b_oir.setEnabled(True)
+        except Exception:  # noqa: BLE001
+            pass
+        extra = (" · " + " ".join(r.avisos)) if r.avisos else ""
+        self.ctx.toast(f"Estilo creado: {os.path.basename(out)} ({len(r.secciones)} secciones). "
+                       f"Ya está cargado en «Escuchar» para probar la batería{extra}", "OK", 9000)
+        return r

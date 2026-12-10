@@ -12,6 +12,7 @@ import numpy as np
 
 import analisis
 import compat
+import contenido
 import demo
 import estilos
 import grooves
@@ -19,7 +20,8 @@ import importar_wav as I
 import motor
 import ppf_format as P
 
-ESTADO: dict = {"pack": None, "engine": None, "voz": 0, "estilo": None}
+ESTADO: dict = {"pack": None, "engine": None, "voz": 0, "estilo": None,
+               "bytes": None, "nombre": "", "original": None, "mejorado": None, "version": "original"}
 
 
 def _bytes(data) -> bytes:
@@ -42,23 +44,77 @@ def _nombre_nota(n: int) -> str:
 
 # ------------------------------------------------------------------ kit
 def abrir_kit(data, nombre: str) -> str:
-    pack = P.load_pack_bytes(_bytes(data), nombre)
+    data = _bytes(data)
+    pack = P.load_pack_bytes(data, nombre)
     if not pack.voices:
         raise ValueError("El pack no tiene voces.")
-    ESTADO["pack"] = pack
-    return elegir_voz(0)
+    ESTADO.update(pack=pack, bytes=data, nombre=nombre, original=pack, mejorado=None, version="original")
+    c = contenido.analizar(pack)
+    # empieza por el primer kit de batería; si no hay, por el primer sonido que se pueda tocar
+    ini = next((v.indice for v in c.kits if v.reproducible), None)
+    if ini is None:
+        ini = next((v.indice for v in c.voces if v.reproducible and v.clase == "sonido"), 0)
+    return elegir_voz(ini)
+
+
+def _teclas(v) -> dict:
+    """Teclas que se preparan para tocar: en un kit, todas las que suenan; en un sonido (piano, cuerdas…),
+    dos octavas centrales para no llenar la memoria del teléfono."""
+    kit = contenido.es_kit(v)
+    zonas: dict = {}
+    for el, kb, lo, hi, vlo, vhi in v.zones():
+        for n in range(lo, (min(hi, lo + 60) if kit else hi) + 1):
+            zonas.setdefault(n, []).append((el, kb, vlo, vhi))
+    if kit or not zonas:
+        return zonas
+    centro = [n for n in range(48, 73) if n in zonas]
+    if not centro:
+        ns = sorted(zonas)
+        m = ns[len(ns) // 2]
+        centro = [n for n in ns if abs(n - m) <= 12]
+    return {n: zonas[n] for n in centro}
+
+
+def _voz_dict(v) -> dict:
+    return {"indice": v.indice, "nombre": v.nombre, "clase": v.clase, "tipo": v.tipo, "teclas": v.teclas,
+            "muestras": v.muestras, "mb": v.mb, "rango": v.rango, "reproducible": v.reproducible, "faltan": v.faltan}
+
+
+def _extra_dict(e) -> dict:
+    return {"indice": e.indice, "nombre": e.nombre, "ext": e.ext, "kb": e.kb}
+
+
+def contenido_dict() -> dict:
+    c = contenido.analizar(ESTADO["pack"])
+    return {"resumen": contenido.resumen(c), "faltan": len(c.faltan), "kits": len(c.kits), "sonidos": len(c.sonidos),
+            "internas": len(c.internas), "voces": [_voz_dict(v) for v in c.voces],
+            "estilos": [_extra_dict(e) for e in c.estilos], "registros": [_extra_dict(e) for e in c.registros],
+            "otros": [_extra_dict(e) for e in c.otros], "mb_total": c.mb_total}
+
+
+def abrir_estilo_pack(indice) -> str:
+    """Abre un estilo que viene dentro del pack."""
+    nombre, data = contenido.estilo_bytes(ESTADO["original"], int(indice))
+    ESTADO["estilo"] = estilos.leer_bytes(data, nombre + ".sty")
+    return estilo_json()
 
 
 def elegir_voz(i: int) -> str:
     pack = ESTADO["pack"]
     v = pack.voices[int(i)]
+    if not any(s.wave_uid in pack.waves for _e, kb, *_r in v.zones() for s in kb.samples):
+        if v.voice_type == "EKB_LEGACY":
+            raise ValueError(f"«{v.name}» viene en el formato de teclados anteriores (muestras comprimidas): "
+                             "el teclado la toca, pero la app todavía no puede reproducirla.")
+        raise ValueError(f"«{v.name}» no tiene muestras en este pack: usa sonidos internos del teclado o muestras de otros packs.")
     ESTADO["voz"] = int(i)
     ESTADO["engine"] = motor.Engine(pack, v)
     ESTADO["engine"].settings.humanizar = False
     notas = {}
-    for el, kb, lo, hi, vlo, vhi in v.zones():
-        for n in range(lo, min(hi, lo + 60) + 1):
-            d = notas.setdefault(n, {"nota": n, "capas": 0, "muestra": ""})
+    kit = contenido.es_kit(v)
+    for n, zs in _teclas(v).items():
+        d = notas.setdefault(n, {"nota": n, "capas": 0, "muestra": ""})
+        for el, kb, vlo, vhi in zs:
             d["capas"] += 1
             w = pack.waves.get(kb.samples[0].wave_uid) if kb.samples else None
             if w is not None and vhi == 127:
@@ -66,7 +122,10 @@ def elegir_voz(i: int) -> str:
     lista = []
     for n in sorted(notas):
         d = notas[n]
-        d["nombre"] = I.GM.get(n) or estilos.PERCUSION.get(n) or d["muestra"] or P.note_name(n)
+        if kit:
+            d["nombre"] = I.GM.get(n) or estilos.PERCUSION.get(n) or d["muestra"] or P.note_name(n)
+        else:
+            d["nombre"] = P.note_name(n)
         d["tecla"] = P.note_name(n)
         lista.append(d)
     mem = analisis.memory_bytes(pack)
@@ -76,10 +135,14 @@ def elegir_voz(i: int) -> str:
         "voces": [x.name for x in pack.voices],
         "voz": int(i),
         "tipo": v.voice_type,
+        "es_kit": kit,
+        "contenido": contenido_dict(),
         "muestras": len(pack.waves),
         "mb": round(mem / 1e6, 2),
         "notas": lista,
     }
+    info["version"] = ESTADO["version"]
+    info["hay_mejorado"] = ESTADO["mejorado"] is not None
     if ESTADO["estilo"] is not None:
         info["faltan"] = _faltan()
     return json.dumps(info)
@@ -90,7 +153,8 @@ def _recortar(x: np.ndarray, sr: int = motor.SR) -> np.ndarray:
     idx = np.where(a > 10 ** (-72 / 20))[0]
     if not len(idx):
         return x[:1]
-    fin = min(len(x), idx[-1] + int(sr * 0.01), int(sr * 6))
+    largo = 6 if ESTADO["engine"] is None or contenido.es_kit(ESTADO["engine"].voice) else 4
+    fin = min(len(x), idx[-1] + int(sr * 0.01), int(sr * largo))
     return x[:fin]
 
 
@@ -100,8 +164,8 @@ def plan_banco() -> str:
     e = ESTADO["engine"]
     cortes: dict[int, set[int]] = {}
     elem: dict[int, object] = {}
-    for el, kb, lo, hi, vlo, vhi in e.voice.zones():
-        for n in range(lo, min(hi, lo + 60) + 1):
+    for n, zs in _teclas(e.voice).items():
+        for el, kb, vlo, vhi in zs:
             cortes.setdefault(n, {1}).add(max(1, vlo))
             cortes[n].add(min(128, vhi + 1))
             elem.setdefault(n, el)
@@ -131,6 +195,90 @@ def render_lote(pedidos_json: str):
         pos += len(flat)
     data = np.concatenate(partes).astype(np.float32).tobytes() if partes else b""
     return json.dumps(meta), data
+
+
+# ------------------------------------------------------------------ mejorar y compactar
+SOLO_COMPACTAR = dict(intensidad=0.0, correcciones=True, procesado=False, balance=False, afinar_toms=False,
+                      hihat=False, abrir_filtro=False, capas="0", fase=False)
+
+
+def plantillas() -> str:
+    import mejora
+    import modelos
+    nombres = ["Solo compactar"] + list(mejora.PLANTILLAS)
+    return json.dumps({"plantillas": nombres, "modelos": list(modelos.MODELOS),
+                       "notas": {k: m.nota for k, m in modelos.MODELOS.items()}})
+
+
+def mejorar_kit(opciones_json: str) -> str:
+    """Mejora una copia del kit original. opciones: modelo, plantilla, compactar ('' | suave | media | fuerte), capas."""
+    import mejora
+    import modelos
+    o = json.loads(opciones_json)
+    pack = P.load_pack_bytes(ESTADO["bytes"], ESTADO["nombre"])
+    # se trabaja con la voz elegida (kit o sonido), no con todo mezclado
+    P.usar_voz(pack, pack.voices[ESTADO["voz"]].uid)
+    plantilla = o.get("plantilla") or "Worship moderno"
+    base = SOLO_COMPACTAR if plantilla == "Solo compactar" else mejora.PLANTILLAS[plantilla]
+    op = mejora.OpcionesMejora(**base)
+    op.modelo = o.get("modelo") or modelos.POR_DEFECTO
+    op.compactar = o.get("compactar") or ""
+    if o.get("capas") == "0":
+        op.capas = "0"
+    filas, avisos, mb0, mb1 = mejora.mejorar(pack, op)
+    data = pack.to_bytes()
+    chk = P.load_pack_bytes(data, ESTADO["nombre"])    # orden del archivo: ESTADO["voz"] sigue valiendo    # orden del archivo: ESTADO["voz"] sigue valiendo
+    if chk.errors or not chk.voices:
+        raise ValueError("El kit mejorado no pasó la verificación; no se guardó nada.")
+    ESTADO["mejorado"] = chk
+    ESTADO["mejorado_bytes"] = data
+    ESTADO["mejorado_sufijo"] = "_PRO_" + op.modelo.replace("PSR-", "")
+    return json.dumps({
+        "mb0": round(mb0, 3), "mb1": round(mb1, 3),
+        "filas": [{"nombre": f.nombre, "tipo": mejora.NOMBRE_TIPO.get(f.tipo, f.tipo), "cambios": f.cambios} for f in filas],
+        "avisos": avisos,
+        "compat": [{"modelo": n, "estado": e, "texto": t} for n, e, t in modelos.compatibilidad(mb1)],
+        "sufijo": ESTADO["mejorado_sufijo"],
+    })
+
+
+def ajustar_pack(modelo: str) -> str:
+    """Reduce TODO el pack hasta que quepa en la memoria del teclado (sin quitar voces ni teclas)."""
+    import ajustar as AJ
+    import modelos
+    m = modelos.MODELOS[modelo]
+    pack = P.load_pack_bytes(ESTADO["bytes"], ESTADO["nombre"])
+    r = AJ.ajustar(pack, m.memoria_mb)
+    data = pack.to_bytes()
+    chk = P.load_pack_bytes(data, ESTADO["nombre"])
+    if chk.errors or not chk.voices:
+        raise ValueError("El pack ajustado no pasó la verificación; no se guardó nada.")
+    ESTADO["mejorado"] = chk
+    ESTADO["mejorado_bytes"] = data
+    ESTADO["mejorado_sufijo"] = "_" + m.nombre.replace("PSR-", "")
+    return json.dumps({
+        "mb0": r.mb0, "mb1": r.mb1, "cabe": r.cabe, "objetivo": m.memoria_mb,
+        "filas": [{"nombre": x.voz, "tipo": x.accion, "cambios": [f"{x.mb_antes:.2f} → {x.mb_despues:.2f} MB · {x.detalle}"]}
+                  for x in r.pasos],
+        "avisos": [] if r.cabe else [f"Ni así cabe en {m.nombre}: habría que quitar alguna voz."],
+        "compat": [{"modelo": n, "estado": e, "texto": t} for n, e, t in modelos.compatibilidad(r.mb1)],
+        "sufijo": ESTADO["mejorado_sufijo"],
+    })
+
+
+def usar_version(cual: str) -> str:
+    """Escuchar el kit 'original' o el 'mejorado'."""
+    if cual == "mejorado" and ESTADO["mejorado"] is not None:
+        ESTADO["pack"], ESTADO["version"] = ESTADO["mejorado"], "mejorado"
+    else:
+        ESTADO["pack"], ESTADO["version"] = ESTADO["original"], "original"
+    return elegir_voz(min(ESTADO["voz"], len(ESTADO["pack"].voices) - 1))
+
+
+def guardar_mejorado() -> bytes:
+    if ESTADO.get("mejorado_bytes") is None:
+        raise ValueError("Primero mejora el kit.")
+    return ESTADO["mejorado_bytes"]
 
 
 # ------------------------------------------------------------------ revisión

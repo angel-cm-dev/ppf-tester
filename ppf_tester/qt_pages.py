@@ -278,19 +278,21 @@ class SamplesPage(Page):
         self.tbl.setRowCount(0)
         status = {}
         order = ("OK", "INFO", "AVISO", "ERROR")
-        for k in self.ctx.kits:
+        for k in ([self.ctx.kit_activo] if self.ctx.kit_activo else []):
             for z in k.zones:
                 r = self.ctx.rep_by_uid.get(z["uid"])
-                st = r.worst if r else "ERROR"
+                externa = r is None and z["uid"] not in pack.waves
+                st = r.worst if r else ("INFO" if externa else "ERROR")
                 key = note_name(z["note_lo"]) if z["note_lo"] == z["note_hi"] else f"{note_name(z['note_lo'])}–{note_name(z['note_hi'])}"
                 if z["vel_lo"] != 1 or z["vel_hi"] != 127:
                     key += f"  v{z['vel_lo']}-{z['vel_hi']}"
                 i = self.tbl.rowCount()
                 self.tbl.insertRow(i)
                 self.tbl.setItem(i, 0, cell(key, bold=True))
-                self.tbl.setItem(i, 1, cell(", ".join(sorted(set(z["samples"]))) or "(falta)"))
+                self.tbl.setItem(i, 1, cell(", ".join(sorted(set(z["samples"]))) or ("(en otro pack)" if externa else "(falta)"),
+                                            "mut" if externa else None))
                 self.tbl.setItem(i, 2, cell(f"{r.peak_db:.1f}" if r else "", "mut", Qt.AlignmentFlag.AlignRight))
-                self.tbl.setItem(i, 3, cell(st, st if st != "OK" else "OK", Qt.AlignmentFlag.AlignCenter, True))
+                self.tbl.setItem(i, 3, cell("OTRO PACK" if externa else st, st if st != "OK" else "OK", Qt.AlignmentFlag.AlignCenter, True))
                 self.zones.append(z)
                 for n in range(z["note_lo"], min(z["note_hi"], z["note_lo"] + 127) + 1):
                     prev = status.get(n)
@@ -618,7 +620,8 @@ class ReviewPage(Page):
         root.addWidget(c2, 1)
 
     def load(self, pack):
-        kits, waves = self.ctx.kits, self.ctx.waves
+        kits = [self.ctx.kit_activo] if self.ctx.kit_activo else []
+        waves = self.ctx.ondas_activas
         kp = [A.Problem("ERROR", "lectura", e) for e in pack.errors] + [p for k in kits for p in k.problems]
         allp = kp + [p for w in waves for p in w.problems]
         for lv in ("ERROR", "AVISO", "INFO"):
@@ -792,7 +795,7 @@ class KeyboardPage(Page):
     def run(self):
         import midi_test as M
         from ppf_tester import _safe, _write_wav
-        if not self.ctx.kits:
+        if not self.ctx.kit_activo:
             return
         port = self.midi_port()
         if port is None:
@@ -805,7 +808,7 @@ class KeyboardPage(Page):
             return
         ch = self.sp_ch.value()
         rec = self.chk_rec.isChecked() and self.in_dev() is not None
-        kit = self.ctx.kits[0]
+        kit = self.ctx.kit_activo
         if QMessageBox.question(self, "PPF Tester", f"Selecciona la voz «{kit.voice}» en RIGHT 1 del teclado (canal {ch}).\n\n¿Empezar la prueba?") != QMessageBox.StandardButton.Yes:
             return
         self.b_test.setEnabled(False)

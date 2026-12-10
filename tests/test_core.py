@@ -15,6 +15,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ppf_tester"))
 
+import analisis as A  # noqa: E402
 import importar_wav as I  # noqa: E402
 import mejora as Mj  # noqa: E402
 import modelos  # noqa: E402
@@ -108,6 +109,33 @@ class KitSintetico(unittest.TestCase):
                 w = self.pack.waves[s.wave_uid]
                 self.assertEqual(s.sample_size, w.frames + 4)
                 self.assertEqual(s.loop_end, w.frames)
+
+    def test_capas_instalables(self):
+        """Con capas de velocidad suena una por golpe: maxSampleCount debe ser 2 (L+R), no la suma de capas
+        (Expansion Manager no deja instalar el kit si es mayor)."""
+        import re
+        x = self.pack.voices[0].xml_bytes.decode()
+        bombo = re.search(r'<waveform number="36">.*?</waveform>', x, re.S).group(0)
+        self.assertEqual(bombo.count("<keybank "), 2)
+        self.assertEqual(re.findall(r"<maxSampleCount>(\d+)<", bombo), ["2"])
+        self.assertFalse([p for p in A.analyze_voice(self.pack, self.pack.voices[0]).problems if p.code == "max_muestras"])
+
+    def test_opciones_de_capas_y_memoria(self):
+        op = I.OpcionesImport(modelo="PSR-S670", capas_max=1, kit_mb=50)
+        plan = I.planificar(self.piezas, op)
+        self.assertTrue(all(len(c) == 1 for c in plan.capas.values()))
+        self.assertEqual(plan.pasos, [])
+
+    def test_dinamica_comprimida(self):
+        import dataclasses
+        natural = I.planificar(self.piezas, dataclasses.replace(self.op, dinamica_natural=True, kit_mb=50))
+        media = I.planificar(self.piezas, dataclasses.replace(self.op, dinamica_natural=True, dinamica=0.5, kit_mb=50))
+
+        def salto(plan):
+            (_, _, suave), (_, _, fuerte) = plan.capas[36]
+            return np.abs(plan.audio[fuerte]).max() / np.abs(plan.audio[suave]).max()
+        self.assertGreater(salto(natural), salto(media))
+        self.assertGreater(salto(media), 1.0)
 
     # ------------------------------------------------------------ formato
     def test_ida_y_vuelta_identica(self):
@@ -205,7 +233,7 @@ class Varios(unittest.TestCase):
             self.assertTrue(all(0 <= st < pasos and 1 <= v <= 127 for st, n, v in notas), nombre)
 
     def test_modelos(self):
-        self.assertEqual(modelos.MODELOS["PSR-S670"].memoria_mb, 32)
+        self.assertEqual(modelos.MODELOS["PSR-S670"].memoria_mb, 30)   # VoiceWaveRomSize de Expansion Manager
         estados = dict((n, e) for n, e, _ in modelos.compatibilidad(40))
         self.assertEqual(estados["PSR-S670"], "ERROR")
         self.assertEqual(estados["PSR-S975"], "OK")

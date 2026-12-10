@@ -38,7 +38,7 @@ VSVersionInfo(
 
 # módulos del núcleo que usa la web app (Python en el navegador con Pyodide)
 WEB_MODULOS = ["ppf_format", "sig", "dsp", "modelos", "sonido", "motor", "grooves", "estilos",
-               "analisis", "compat", "importar_wav", "demo"]
+               "analisis", "compat", "importar_wav", "demo", "correccion", "mejora", "compactar", "contenido", "ajustar"]
 WEB_PY = os.path.join(ROOT, "docs", "app", "py")
 
 

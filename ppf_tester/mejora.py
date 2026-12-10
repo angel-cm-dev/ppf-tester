@@ -11,7 +11,7 @@ import numpy as np
 import correccion as C
 import dsp
 import modelos
-from ppf_format import (Pack, Wave, add_wave, edit_element, remove_unused_waves, reparse_voices,
+from ppf_format import (voice_resource, Pack, Wave, add_wave, edit_element, remove_unused_waves, reparse_voices,
                         replace_wave, set_velocity_layers)
 
 TIPOS = ("bombo", "caja", "tom", "hihat", "ride", "crash", "perc")
@@ -69,6 +69,8 @@ CADENAS = {
 BALANCE = {"bombo": 0.0, "caja": 0.0, "tom": -2.0, "hihat": -10.0, "ride": -10.0, "crash": -6.0, "perc": -6.0}
 # corte del filtro para capas suaves (Hz)
 CORTE_SUAVE = {"bombo": 2500, "caja": 3500, "tom": 3000, "hihat": 5000, "ride": 5000, "crash": 4500, "perc": 4000}
+# envío a la reverb por pieza (0-127), como en una mezcla de batería: el bombo casi seco, caja y toms con más
+ENVIO_REVERB = {"bombo": 35, "caja": 110, "tom": 100, "hihat": 55, "ride": 70, "crash": 90, "perc": 80}
 PRIORIDAD_CAPAS = ["caja", "bombo", "tom", "hihat", "perc", "ride", "crash"]
 
 
@@ -115,11 +117,16 @@ class OpcionesMejora:
     hihat: bool = True
     abrir_filtro: bool = True
     corte_hz: float = 16000.0
-    capas: str = "auto"            # auto | 0 | 2 | 3
+    capas: str = "auto"            # auto | 0 | 2 | 3 | 4
     nivel_teclado: bool = False    # nivel de referencia por pieza (en vez del balance relativo)
     sala: float = 0.0              # sala integrada (0..1)
     sala_tam: float = 0.4
     fase: bool = True              # corregir fase de muestras estéreo
+    compactar: str = ""            # "" | suave | media | fuerte: recortar colas y unir muestras repetidas
+    presupuesto_mb: float | None = None   # memoria máxima del kit con sus capas (None = la recomendada del modelo)
+    recortar_inicio: bool = False  # quitar el silencio inicial de cada golpe (responde antes)
+    reverb_voz: int | None = None  # reverb del teclado para el kit (0-127; None = no se cambia). No gasta memoria
+    reverb_por_pieza: bool = False # envío a la reverb por pieza, como en una mezcla: bombo seco, caja y toms más
 
 
 @dataclass
@@ -130,6 +137,12 @@ class Fila:
     cambios: list[str] = field(default_factory=list)
     antes: np.ndarray | None = None
     despues: np.ndarray | None = None
+
+
+def _kit(pack) -> int:
+    """La voz que se mejora: la voz elegida (pack.voices[0]) si es un kit; si no, el primer kit del pack."""
+    from contenido import es_kit, indice_kit
+    return 0 if pack.voices and es_kit(pack.voices[0]) else indice_kit(pack)
 
 
 def _mb(pack) -> float:
@@ -143,12 +156,27 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
     avisos: list[str] = []
     if not pack.voices:
         return [], ["El pack no tiene voces."], mb0, mb0
-    voice = pack.voices[0]
+    from contenido import es_kit
+    hay_kit = es_kit(pack.voices[0])     # la voz elegida (kit o sonido)
+    # 0. compactar (antes de todo, para que las capas nuevas salgan ya recortadas)
+    compactado: dict[str, list[str]] = {}
+    if op.compactar:
+        import compactar as K
+        log("Compactando (colas y muestras repetidas)…")
+        cambios, _a, _b = K.compactar(pack, K.OpcionesCompactar(op.compactar))
+        for nombre, txt in cambios:
+            compactado.setdefault(nombre, []).append(txt)
+    if not hay_kit:
+        avisos.append(f"«{pack.voices[0].name}» es un sonido, no un kit: la mejora por pieza es solo para baterías. "
+                      + ("Se aplicó solo la compresión." if op.compactar else "No se cambió el sonido."))
+        reparse_voices(pack)
+        return [], avisos, mb0, _mb(pack)
+    voice = pack.voices[_kit(pack)]
     original = {uid: w.samples.copy() for uid, w in pack.waves.items()}
 
     def uso():
         u: dict[str, list[int]] = {}
-        for el, kb, lo, hi, vlo, vhi in pack.voices[0].zones():
+        for el, kb, lo, hi, vlo, vhi in pack.voices[_kit(pack)].zones():
             for s in kb.samples:
                 u.setdefault(s.wave_uid, [])
                 if lo not in u[s.wave_uid]:
@@ -158,12 +186,13 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
     filas: dict[str, Fila] = {}
     for uid, notas in uso().items():
         w = pack.waves[uid]
-        filas[w.name] = Fila(w.name, clasificar(w.name, notas, w), sorted(notas), antes=original[uid])
+        filas[w.name] = Fila(w.name, clasificar(w.name, notas, w), sorted(notas), list(compactado.get(w.name, [])),
+                             antes=original[uid])
 
     # 1. correcciones básicas
     if op.correcciones:
         log("Correcciones básicas (DC, clics, silencio final)…")
-        for name, done in C.corregir(pack, C.Opciones()):
+        for name, done in C.corregir(pack, C.Opciones(recortar_inicio=op.recortar_inicio)):
             if name in filas:
                 filas[name].cambios += done
 
@@ -193,7 +222,7 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
     if op.fase:
         import sonido
         pares = set()
-        for el, kb, lo, hi, vlo, vhi in pack.voices[0].zones():
+        for el, kb, lo, hi, vlo, vhi in pack.voices[_kit(pack)].zones():
             if len(kb.samples) == 2 and kb.samples[0].wave_uid != kb.samples[1].wave_uid:
                 pares.add((kb.samples[0].wave_uid, kb.samples[1].wave_uid))
         for lu, ru in pares:
@@ -244,7 +273,7 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
 
     # 4. afinar notas que repiten la misma muestra
     reparse_voices(pack)
-    voice = pack.voices[0]
+    voice = pack.voices[_kit(pack)]
     if op.afinar_toms:
         for name, f in filas.items():
             if len(f.notas) < 2 or f.tipo not in ("tom", "bombo"):
@@ -267,6 +296,26 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
                     f.cambios.append("grupo de corte del hi-hat")
 
     # 6. filtro de la voz
+    # reverb: la del teclado (envío de la voz) y el envío de cada pieza
+    if op.reverb_voz is not None:
+        r_ = voice_resource(pack, voice)
+        x_ = r_.get(b"FBIN").decode("utf-8")
+        x_ = re.sub(r"(<effectSet>\s*<reverbSend>)\d+(</reverbSend>)", rf"\g<1>{int(op.reverb_voz)}\g<2>", x_, count=1)
+        r_.set(b"FBIN", x_.encode("utf-8"))
+        reparse_voices(pack)
+        voice = pack.voices[_kit(pack)]
+        avisos.append(f"Reverb del teclado para el kit: {int(op.reverb_voz)} (no ocupa memoria).")
+    if op.reverb_por_pieza:
+        for f in filas.values():
+            envio = ENVIO_REVERB.get(f.tipo)
+            if envio is None:
+                continue
+            for n in f.notas:
+                edit_element(pack, voice, n, "drumSetup", "reverbSend", envio)
+            f.cambios.append(f"reverb de la pieza {envio}")
+        reparse_voices(pack)
+        voice = pack.voices[_kit(pack)]
+
     if op.abrir_filtro:
         notas = sorted({n for f in filas.values() for n in f.notas})
         for n in notas:
@@ -274,16 +323,17 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
         avisos.append(f"Filtro paso-bajo abierto a {op.corte_hz:.0f} Hz en las teclas del kit (verifícalo en Expansion Manager).")
 
     reparse_voices(pack)
-    voice = pack.voices[0]
+    voice = pack.voices[_kit(pack)]
 
     # 7. capas de velocidad (dentro del presupuesto de memoria del modelo)
     ncapas = modelo.capas if op.capas == "auto" else int(op.capas)
     if ncapas >= 2:
         log(f"Capas de velocidad ({ncapas}) para {modelo.nombre}…")
-        rangos = [(1, 79), (80, 127)] if ncapas == 2 else [(1, 55), (56, 99), (100, 127)]
+        rangos = {2: [(1, 79), (80, 127)], 3: [(1, 55), (56, 99), (100, 127)],
+                  4: [(1, 40), (41, 70), (71, 100), (101, 127)]}[min(4, ncapas)]
         from motor import parse_sound
         sound, _ = parse_sound(voice)
-        presupuesto = modelo.kit_max_mb
+        presupuesto = op.presupuesto_mb or modelo.kit_max_mb
         hechos = set()
         orden = sorted(filas.values(), key=lambda f: PRIORIDAD_CAPAS.index(f.tipo))
         for f in orden:
@@ -303,7 +353,7 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
             capas_uid = []
             extra = 0.0
             for i, (vlo, vhi) in enumerate(rangos[:-1]):
-                factor = 1.0 if i == 0 else 0.5
+                factor = 1.0 - i / max(1, len(rangos) - 1)          # 1 = la más suave
                 tdb = float(es.touch_db[vhi] * es.touch_sens) if es is not None and es.touch_db is not None else 40 * np.log10(vhi / 127)
                 y = capa_suave(w.samples, w.rate, f.tipo, factor, tdb)
                 capas_uid.append((vlo, vhi, y))
@@ -324,6 +374,8 @@ def mejorar(pack: Pack, op: OpcionesMejora, log=lambda s: None) -> tuple[list[Fi
 
     remove_unused_waves(pack)
     reparse_voices(pack)
+    from ppf_format import reparar_max_muestras
+    reparar_max_muestras(pack)
     for f in filas.values():
         uid = by_name.get(f.nombre)
         if uid in pack.waves:

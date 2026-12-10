@@ -3,7 +3,7 @@ import { loadPyodide } from "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyod
 
 const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/";
 const MODULOS = ["ppf_format", "sig", "dsp", "modelos", "sonido", "motor", "grooves", "estilos",
-  "analisis", "compat", "importar_wav", "demo", "web_api"];
+  "analisis", "compat", "importar_wav", "demo", "correccion", "mejora", "compactar", "contenido", "ajustar", "web_api"];
 const VERSION = new URL(self.location).searchParams.get("v") || "";
 
 let py = null;
@@ -49,6 +49,15 @@ const FUNCIONES = {
     return { meta, data, transferir: [data] };
   },
   revisar: () => api.revisar(),
+  abrir_estilo_pack: (i) => api.abrir_estilo_pack(i),
+  plantillas: () => api.plantillas(),
+  mejorar_kit: (opciones) => api.mejorar_kit(opciones),
+  ajustar_pack: (modelo) => api.ajustar_pack(modelo),
+  usar_version: (cual) => api.usar_version(cual),
+  guardar_mejorado: () => {
+    const data = aBuffer(api.guardar_mejorado());
+    return { data, transferir: [data] };
+  },
   ritmos: () => api.ritmos(),
   abrir_estilo: (datos, nombre) => api.abrir_estilo(datos, nombre),
   estilo_json: () => api.estilo_json(),

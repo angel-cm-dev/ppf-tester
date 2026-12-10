@@ -1,10 +1,10 @@
 /* Service worker: la app funciona sin conexión después de la primera visita. */
-const VERSION = "ppf-app-3";
+const VERSION = "ppf-app-8";
 const PY = ["ppf_format", "sig", "dsp", "modelos", "sonido", "motor", "grooves", "estilos",
-  "analisis", "compat", "importar_wav", "demo", "web_api"];
-const APP = ["./", "index.html", "app.css?v=3", "app.js?v=1", "audio.js?v=1", "worker.js?v=1",
+  "analisis", "compat", "importar_wav", "demo", "correccion", "mejora", "compactar", "contenido", "ajustar", "web_api"];
+const APP = ["./", "index.html", "app.css?v=7", "app.js?v=6", "audio.js?v=1", "worker.js?v=6",
   "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png",
-  ...PY.map((m) => `py/${m}.py?v=1`)];
+  ...PY.map((m) => `py/${m}.py?v=6`)];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(APP)).then(() => self.skipWaiting()));

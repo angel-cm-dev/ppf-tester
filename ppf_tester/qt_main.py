@@ -308,9 +308,10 @@ class SettingsDialog(QDialog):
 # ================================================================ ventana
 NAV = [("import", "Importar WAV", "folder"), ("library", "Biblioteca", "library"), ("voices", "Voces y pads", "music"),
        ("samples", "Muestras", "wave"), ("listen", "Escuchar", "headphones"), ("live", "En vivo", "pads"),
-       ("improve", "Mejorar kit", "sparkle"), ("review", "Revisión", "check"), ("keyboard", "Teclado", "piano"),
-       ("set", "Set del teclado", "stack")]
-SIN_PACK = {"import", "library", "voices", "set"}     # páginas que no necesitan un kit abierto
+       ("improve", "Mejorar y comprimir", "sparkle"), ("review", "Revisión", "check"), ("keyboard", "Teclado", "piano"),
+       ("set", "Set del teclado", "stack"), ("midisty", "MIDI a estilo", "music"),
+       ("panel", "Panel de control", "play")]
+SIN_PACK = {"import", "library", "voices", "set", "midisty", "panel"}     # páginas que no necesitan un kit abierto
 
 
 class MainWindow(QMainWindow):
@@ -325,6 +326,7 @@ class MainWindow(QMainWindow):
         self.bridge = Bridge()
         self.pack = None
         self.kits, self.waves, self.rep_by_uid = [], [], {}
+        self.kit_activo, self.ondas_activas = None, []     # análisis solo de la voz elegida
         self.modified = False
         self.undo_stack, self.redo_stack = [], []
         self.setAcceptDrops(True)
@@ -465,11 +467,21 @@ class MainWindow(QMainWindow):
         st.setContentsMargins(20, 12, 20, 12)
         st.setSpacing(34)
         self.stat = {}
-        for key, lab in (("title", "Pack"), ("voices", "Voces"), ("waves", "Muestras"), ("mem", "Audio"),
+        for key, lab in (("title", "Pack"), ("voices", "Trabajando con"), ("waves", "Muestras"), ("mem", "Audio"),
                          ("ERROR", "Errores"), ("AVISO", "Avisos")):
             b = QVBoxLayout()
             b.setSpacing(0)
             b.addWidget(caption(lab))
+            if key == "voices":
+                from PySide6.QtWidgets import QComboBox
+                self.cb_voz = QComboBox()
+                self.cb_voz.setMinimumWidth(230)
+                self.cb_voz.setToolTip("Kits de batería y sonidos del pack: elige con cuál trabajar")
+                self.cb_voz.activated.connect(self._cambiar_voz)
+                b.addWidget(self.cb_voz)
+                self.stat[key] = self.cb_voz
+                st.addLayout(b, 2)
+                continue
             v = QLabel("—")
             col = C.get(key, C["fg"])
             v.setStyleSheet(f"font-size: {'15pt; font-weight: 300' if key == 'title' else '14pt; font-weight: 700'}; color: {col};")
@@ -493,9 +505,14 @@ class MainWindow(QMainWindow):
         self.voices = VoicesPage(self)
         self.live = LivePage(self)
         self.set_page = SetPage(self)
+        from qt_pages3 import MidiEstiloPage
+        self.midisty = MidiEstiloPage(self)
+        from qt_panel import PanelControlPage
+        self.panel = PanelControlPage(self)
         self.pages = {"import": self.importer, "library": self.library, "voices": self.voices, "samples": self.samples,
                       "listen": self.listen, "live": self.live, "improve": self.improve, "review": self.review,
-                      "keyboard": self.keyboard, "set": self.set_page}
+                      "keyboard": self.keyboard, "set": self.set_page, "midisty": self.midisty,
+                      "panel": self.panel}
         for p in self.pages.values():
             self.stack.addWidget(p)
         ml.addWidget(self.stack, 1)
@@ -565,6 +582,48 @@ class MainWindow(QMainWindow):
         if key != "live":
             self.live.stop()
 
+    # ------------------------------------------------------------- kit o sonido con el que se trabaja
+    def _elegir_voz_al_abrir(self, p, cont):
+        from ppf_format import usar_voz
+        tocables = [v for v in cont.voces if v.reproducible and v.muestras]
+        if not tocables:
+            return
+        defecto = next((v for v in tocables if v.clase == "bateria"), tocables[0])
+        elegida = defecto
+        if len(tocables) > 1:
+            from qt_pages3 import ElegirVoz
+            d = ElegirVoz(self, cont, defecto.indice)
+            if d.exec():
+                elegida = next((v for v in tocables if v.indice == d.indice), defecto)
+        usar_voz(p, _uid_en_archivo(p, elegida.indice))
+
+    def _pintar_voces(self, p, cont):
+        from ppf_format import orden_archivo
+        cb = self.cb_voz
+        cb.blockSignals(True)
+        cb.clear()
+        orden = orden_archivo(p)
+        activa = p.voices[0].uid if p.voices else ""
+        etiqueta = {"bateria": "Kit", "sonido": "Sonido", "interna": "Interna"}
+        for v in cont.voces:
+            uid = orden[v.indice].uid
+            cb.addItem(f"{etiqueta[v.clase]} · {v.nombre}", uid)
+            if not (v.reproducible and v.muestras):
+                cb.model().item(cb.count() - 1).setEnabled(False)
+            if uid == activa:
+                cb.setCurrentIndex(cb.count() - 1)
+        cb.blockSignals(False)
+        cb.setToolTip(Ct_texto(cont) + "\n\nElige aquí con qué kit o sonido trabajar.")
+
+    def _cambiar_voz(self, i):
+        from ppf_format import usar_voz
+        uid = self.cb_voz.itemData(i)
+        if not self.pack or not uid or (self.pack.voices and self.pack.voices[0].uid == uid):
+            return
+        usar_voz(self.pack, uid)
+        self._loaded((self.pack, self.kits, self.waves), keep_page=True)
+        self.toast(f"Trabajando con «{self.pack.voices[0].name}»", "OK")
+
     def current_key(self):
         w = self.stack.currentWidget()
         return next((k for k, p in self.pages.items() if p is w), None)
@@ -622,11 +681,25 @@ class MainWindow(QMainWindow):
         self.pack, self.kits, self.waves = res
         self.rep_by_uid = {w.uid: w for w in self.waves}
         p = self.pack
-        cnt = lambda lv: sum(x.level == lv for w in self.waves for x in w.problems) + sum(x.level == lv for k in self.kits for x in k.problems)
+        import contenido as Ct
+        cont = Ct.analizar(p)
+        if not keep_page:
+            self._elegir_voz_al_abrir(p, cont)
+            cont = Ct.analizar(p)
+        # todo lo que se muestra es de la voz elegida (kit o sonido), no de todo el pack mezclado
+        act = p.voices[0].uid if p.voices else ""
+        self.kit_activo = next((k for k in self.kits if k.uid == act), self.kits[0] if self.kits else None)
+        usados = {s.wave_uid for _e, kb, *_r in p.voices[0].zones() for s in kb.samples} if p.voices else set()
+        self.ondas_activas = [w for w in self.waves if w.uid in usados]
+        kp = self.kit_activo.problems if self.kit_activo else []
+        cnt = lambda lv: sum(x.level == lv for w in self.ondas_activas for x in w.problems) + sum(x.level == lv for x in kp)  # noqa: E731
         self.stat["title"].setText(p.title)
-        self.stat["voices"].setText(str(len(p.voices)))
-        self.stat["waves"].setText(str(len(p.waves)))
-        self.stat["mem"].setText(f"{A.memory_bytes(p) / 1e6:.2f} MB")
+        self._pintar_voces(p, cont)
+        mb_voz = sum(p.waves[u].frames * p.waves[u].channels * 2 for u in usados if u in p.waves) / 1e6
+        self.stat["waves"].setText(str(len(usados)) if len(p.voices) > 1 else str(len(p.waves)))
+        self.stat["waves"].setToolTip(f"{len(usados)} muestras de «{p.voices[0].name}» · {len(p.waves)} en todo el pack" if p.voices else "")
+        self.stat["mem"].setText(f"{mb_voz:.2f} MB" if len(p.voices) > 1 else f"{A.memory_bytes(p) / 1e6:.2f} MB")
+        self.stat["mem"].setToolTip(f"«{p.voices[0].name}»: {mb_voz:.2f} MB · todo el pack: {A.memory_bytes(p) / 1e6:.2f} MB" if p.voices else "")
         self.stat["ERROR"].setText(str(cnt("ERROR") + len(p.errors)))
         self.stat["AVISO"].setText(str(cnt("AVISO")))
         for page in self.pages.values():
@@ -638,6 +711,17 @@ class MainWindow(QMainWindow):
             self.redo_stack.clear()
             self.add_recent(p.path)
             self.go("samples")
+            from qt_estilos import cargar_del_pack
+            n_sty = cargar_del_pack(self, p)
+            import registros as RG
+            probs_rgt = RG.revisar(p)
+            if probs_rgt:
+                QTimer.singleShot(9000, lambda n=len(probs_rgt): self.toast(
+                    f"El registro del pack no encontraría {n} cosa(s) (voces con otro nombre o ícono). "
+                    "Repáralo con: ppf_tester.py registros PACK.ppf --reparar", "AVISO", 9000))
+            if len(p.voices) > 1 or n_sty:
+                extra = f" · {n_sty} estilo{'s' if n_sty != 1 else ''} listo{'s' if n_sty != 1 else ''} en «Escuchar» y «En vivo»" if n_sty else ""
+                self.toast(f"Trabajando con «{p.voices[0].name}». Este pack trae: {Ct.resumen(cont)}{extra}", "INFO", 8000)
             self.toast(f"{os.path.basename(p.path)} listo", "OK")
         else:
             self.go(self.current_key() or "samples")
@@ -717,7 +801,7 @@ class MainWindow(QMainWindow):
         if not self.pack:
             return
         out = os.path.splitext(self.pack.path)[0] + "_informe.html"
-        R.write_report(out, self.pack, self.kits, self.waves)
+        R.write_report(out, self.pack, [self.kit_activo] if self.kit_activo else self.kits, self.ondas_activas or self.waves)
         webbrowser.open("file:///" + os.path.abspath(out).replace("\\", "/"))
         self.toast("Informe abierto en el navegador", "OK")
 
@@ -910,6 +994,16 @@ class MainWindow(QMainWindow):
         self.live.stop()
         self.audio.close()
         super().closeEvent(e)
+
+
+def Ct_texto(cont) -> str:
+    import contenido
+    return contenido.texto(cont)
+
+
+def _uid_en_archivo(pack, indice: int) -> str:
+    from ppf_format import orden_archivo
+    return orden_archivo(pack)[indice].uid
 
 
 def main():

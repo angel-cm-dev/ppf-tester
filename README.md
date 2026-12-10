@@ -28,7 +28,7 @@
   del estilo le faltan al kit y añade el estilo a la **demo en MP3**.
 - **App para el móvil (iPhone y Android)**: [angel-cm-dev.github.io/ppf-tester/app](https://angel-cm-dev.github.io/ppf-tester/app/).
   Web app instalable («Añadir a pantalla de inicio») que abre tus `.ppf` con pads, estilos `.sty`, revisión,
-  compatibilidad y demos para compartir. Usa el mismo motor en Python dentro del navegador (Pyodide): nada se sube
+  compatibilidad, **mejorar y compactar** (con comparación Original/Mejorado y guardar el `.ppf`) y demos para compartir. Usa el mismo motor en Python dentro del navegador (Pyodide): nada se sube
   a ningún sitio y funciona sin conexión tras la primera visita.
 
 ## Novedades de la versión 5
@@ -97,8 +97,8 @@
 
 | Modelo | Memoria | Recomendado por kit | Capas de velocidad (auto) |
 |---|---|---|---|
-| PSR-S670 | ≈ 32 MB | ≤ 4 MB | 2 (sin capas en platos) |
-| PSR-S770 | 160 MB | ≤ 20 MB | 3 |
+| PSR-S670 | ≈ 30 MB | ≤ 4 MB | 2 (sin capas en platos) |
+| PSR-S770 | ≈ 158 MB | ≤ 20 MB | 3 |
 | PSR-S775 | 280 MB | ≤ 30 MB | 3 |
 | PSR-S970 | 512 MB | ≤ 50 MB | 3 |
 | PSR-S975 | 768 MB | ≤ 60 MB | 3 |
@@ -140,6 +140,8 @@ python ppf_tester/ppf_tester.py mejorar-carpeta "C:\Mis kits" --modelo S670
 python ppf_tester/ppf_tester.py importar "C:\Mis WAV\Kit multi-mic" --ambiente 30 --sala 20
 python ppf_tester/ppf_tester.py compat   MI_KIT.ppf
 python ppf_tester/ppf_tester.py demo     MI_KIT.ppf --ritmos "Worship 6/8,Pop 4/4"
+python ppf_tester/ppf_tester.py contenido MI_PACK.ppf
+python ppf_tester/ppf_tester.py compactar MI_KIT.ppf --nivel media
 python ppf_tester/ppf_tester.py estilo   MI_ESTILO.sty --kit MI_KIT.ppf --salida estilo_con_mi_kit.mp3
 python ppf_tester/ppf_tester.py voz      "C:\Mis WAV\Piano" --plantilla VOZ_NORMAL.ppf
 python ppf_tester/ppf_tester.py voz      PAD.wav --pad --ataque 0.8 --plantilla VOZ_NORMAL.ppf

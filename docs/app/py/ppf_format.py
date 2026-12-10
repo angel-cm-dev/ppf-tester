@@ -18,6 +18,7 @@ Las ondas son AIFF con tipo de FORM "YTWV" (COMM, MARK, INST, SSND, PCM 16 bit B
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import struct
 import xml.etree.ElementTree as ET
@@ -286,7 +287,8 @@ def parse_voice(uid: str, name: str, icon: str, xml_bytes: bytes) -> Voice:
         for kb in wf.findall("keybank"):
             refs = []
             for s in kb.findall("sample"):
-                path = _txt(s, "waveFilePath")
+                # uvf 1.3/1.11: <waveFilePath> · uvf 1.5 y voces EKB_LEGACY: <waveFile>
+                path = _txt(s, "waveFilePath") or _txt(s, "waveFile")
                 if not path:
                     continue
                 refs.append(SampleRef(
@@ -343,6 +345,8 @@ class Pack:
     voices: list[Voice]
     waves: dict[str, Wave]
     errors: list[str]
+    comprimidas: set[str] = field(default_factory=set)   # ondas WXC de voces EKB_LEGACY (se conservan sin leer)
+    activa: str = ""      # uid de la voz con la que se trabaja: va primero en pack.voices (no cambia el archivo)
 
     @property
     def title(self) -> str:
@@ -379,6 +383,7 @@ def load_pack_bytes(data: bytes, path: str = "") -> Pack:
         raise ValueError("No es un archivo .ppf de Yamaha Expansion Manager (falta 'XPFH').")
     flags = data[4:8]
     top, resources, voices, waves, errors = [], [], [], {}, []
+    comprimidas: set[str] = set()
     for tag, body in read_chunks(data, 8, len(data)):
         if tag != b"BLOB":
             top.append((tag, body))
@@ -394,6 +399,9 @@ def load_pack_bytes(data: bytes, path: str = "") -> Pack:
         try:
             if ext == "uvf":
                 voices.append(parse_voice(uid, name, d.get(b"EICO", b"").decode("ascii", "replace"), fbin))
+            elif ext == "APCp" and es_comprimida(fbin):
+                # muestra comprimida de teclados anteriores (voces EKB_LEGACY): se conserva tal cual
+                comprimidas.add(uid)
             elif ext == "APCp":
                 if hashlib.sha1(fbin).hexdigest() != uid:
                     errors.append(f"Onda '{name}': el ID no coincide con su contenido (archivo posiblemente dañado).")
@@ -403,17 +411,29 @@ def load_pack_bytes(data: bytes, path: str = "") -> Pack:
                 waves[uid] = w
         except Exception as e:  # noqa: BLE001
             errors.append(f"Recurso '{name}' ({ext}): no se pudo leer: {e}")
-    return Pack(path, flags, top, resources, voices, waves, errors)
+    return Pack(path, flags, top, resources, voices, waves, errors, comprimidas)
 
 
 # --------------------------------------------------- reemplazo de una onda
+def mismo_archivo(a: str, b: str) -> bool:
+    """True si las dos rutas son el mismo archivo (también con otras mayúsculas o por otro camino)."""
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
 def replace_wave(pack: Pack, old_uid: str, new_wave: Wave):
     """Sustituye una onda en el pack: recalcula el SHA-1 y actualiza el XML."""
     fbin = new_wave.to_fbin()
     new_uid = hashlib.sha1(fbin).hexdigest()
     old = pack.waves[old_uid]
-    delta = new_wave.samples.shape[0] - old.frames
     new_frames = new_wave.samples.shape[0]
+    ya_existe = new_uid != old_uid and new_uid in pack.waves
+    if ya_existe:                                  # el pack ya tiene esa misma muestra: no se duplica
+        pack.resources = [r for r in pack.resources if not (r.ext == "APCp" and r.uid == old_uid)]
     for r in pack.resources:
         if r.ext == "APCp" and r.uid == old_uid:
             r.uid = new_uid
@@ -426,17 +446,35 @@ def replace_wave(pack: Pack, old_uid: str, new_wave: Wave):
 
         def fix_sample(m: re.Match) -> str:
             block = m.group(0)
-            if f"<waveFilePath>{old_uid}</waveFilePath>" not in block:
+            if f"<waveFilePath>{old_uid}</waveFilePath>" not in block and f"<waveFile>{old_uid}</waveFile>" not in block:
                 return block
             block = block.replace(old_uid, new_uid)
 
-            def adj(tag, fn):
-                nonlocal block
-                block = re.sub(rf"<{tag}>(\d+)</{tag}>", lambda mm: f"<{tag}>{fn(int(mm.group(1)))}</{tag}>", block, count=1)
+            def leer(tag):
+                mm = re.search(rf"<{tag}>(\d+)</{tag}>", block)
+                return int(mm.group(1)) if mm else None
 
-            adj("sampleSize", lambda v: max(1, v + delta))
-            adj("loopEndPoint", lambda v: min(v, new_frames) if delta < 0 else (new_frames if v == old.frames else v))
-            adj("loopStartPoint", lambda v: min(v, max(0, new_frames - 1)))
+            def poner(tag, v):
+                nonlocal block
+                block = re.sub(rf"<{tag}>\d+</{tag}>", f"<{tag}>{v}</{tag}>", block, count=1)
+
+            ss, le, ls = leer("sampleSize"), leer("loopEndPoint"), leer("loopStartPoint")
+            if ss is not None:
+                off = ss - old.frames
+                if off >= 0:                       # suena el archivo entero (sampleSize = frames + 4)
+                    n_ss = max(1, new_frames + off)
+                else:                              # solo suena una parte: se conserva, salvo que el archivo sea más corto
+                    n_ss = max(1, min(ss, new_frames))
+                poner("sampleSize", n_ss)
+            else:
+                n_ss = None
+            if le is not None:
+                n_le = new_frames if le == old.frames else min(le, new_frames)
+                if n_ss is not None and ss is not None and ss >= le:
+                    n_le = min(n_le, n_ss - (ss - le))     # mantiene la distancia final de loop -> final de muestra
+                poner("loopEndPoint", max(0, n_le))
+            if ls is not None:
+                poner("loopStartPoint", min(ls, max(0, new_frames - 1)))
             return block
 
         xml = re.sub(r"<sample position=\"[A-Z]+\">.*?</sample>", fix_sample, xml, flags=re.S)
@@ -444,7 +482,8 @@ def replace_wave(pack: Pack, old_uid: str, new_wave: Wave):
     new_wave.uid = new_uid
     new_wave.frames = new_frames
     del pack.waves[old_uid]
-    pack.waves[new_uid] = new_wave
+    if not ya_existe:
+        pack.waves[new_uid] = new_wave
     return new_uid
 
 
@@ -462,6 +501,28 @@ def reparse_voices(pack: Pack):
         if r.ext == "uvf":
             vs.append(parse_voice(r.uid, r.name, (r.get(b"EICO") or b"").decode("ascii", "replace"), r.get(b"FBIN")))
     pack.voices = vs
+    _activa_primero(pack)
+
+
+def _activa_primero(pack: Pack):
+    if pack.activa:
+        i = next((k for k, v in enumerate(pack.voices) if v.uid == pack.activa), None)
+        if i:
+            pack.voices.insert(0, pack.voices.pop(i))
+
+
+def orden_archivo(pack: Pack) -> list[Voice]:
+    """Las voces en el orden en que están guardadas en el archivo."""
+    pos = {r.uid: i for i, r in enumerate(pack.resources) if r.ext == "uvf"}
+    return sorted(pack.voices, key=lambda v: pos.get(v.uid, 0))
+
+
+def usar_voz(pack: Pack, uid: str):
+    """Elige con qué voz (kit o sonido) se trabaja: pasa a ser pack.voices[0] para toda la app.
+    El archivo guardado mantiene su orden original."""
+    pack.activa = uid
+    pack.voices = orden_archivo(pack)
+    _activa_primero(pack)
 
 
 def _sub_first(text: str, tag: str, value: str) -> tuple[str, bool]:
@@ -477,7 +538,7 @@ def edit_element(pack: Pack, voice: Voice, number: int, block: str | None, tag: 
     """
     r = voice_resource(pack, voice)
     xml = r.get(b"FBIN").decode("utf-8")
-    m = re.search(rf'<voiceElement number="{number}"[^>]*>.*?</voiceElement>', xml, re.S)
+    m = re.search(rf'<voiceElement\b[^>]*?\bnumber="{number}"[^>]*>.*?</voiceElement>', xml, re.S)
     if not m:
         return False
     el = m.group(0)
@@ -520,11 +581,71 @@ def add_wave(pack: Pack, template: Wave, samples: np.ndarray, name: str) -> str:
     return uid
 
 
+def reparar_max_muestras(pack: Pack) -> int:
+    """Cada forma de onda declara cuántas muestras suenan A LA VEZ (maxSampleCount): 1 en mono, 2 en estéreo.
+    Con capas de velocidad suena una sola capa por golpe. Si el valor es la suma de todas las capas (por ejemplo 8),
+    Expansion Manager no deja instalar el kit. Devuelve cuántas formas de onda corrigió."""
+    hechos = 0
+    for r in pack.resources:
+        if r.ext != "uvf":
+            continue
+        xml = r.get(b"FBIN").decode("utf-8")
+
+        def wf(m):
+            nonlocal hechos
+            bloque = m.group(0)
+            por_kb = [k.count("<sample ") for k in re.findall(r"<keybank number=.*?</keybank>", bloque, re.S)]
+            if not por_kb:
+                return bloque
+            real = max(por_kb)
+            actual = re.search(r"<maxSampleCount>(\d+)</maxSampleCount>", bloque)
+            if actual and int(actual.group(1)) > real:
+                hechos += 1
+                return bloque.replace(actual.group(0), f"<maxSampleCount>{real}</maxSampleCount>", 1)
+            return bloque
+        nuevo = re.sub(r'<waveform number="\d+">.*?</waveform>', wf, xml, flags=re.S)
+        if nuevo != xml:
+            r.set(b"FBIN", nuevo.encode("utf-8"))
+    if hechos:
+        reparse_voices(pack)
+    return hechos
+
+
+def nuevos_ids(pack: Pack) -> None:
+    """Da IDs nuevos al pack y a sus voces y estilos. Necesario cuando se crean VARIANTES de un mismo pack
+    (por ejemplo, varias versiones de un kit): Expansion Manager reconoce las voces por su ID y, si dos packs
+    comparten IDs, las mezcla y no deja instalarlas. Las muestras no cambian (su ID es su contenido)."""
+    import uuid
+    pack.top = [(t, ("{" + str(uuid.uuid4()) + "}").encode("ascii") if t == b"EUID" else b) for t, b in pack.top]
+    for r in pack.resources:
+        if r.ext in ("uvf", "sty", "STY", "RGT", "rgt") and r.uid.startswith("{"):
+            r.uid = "{" + str(uuid.uuid4()) + "}"
+            r.set(b"EUID", r.uid.encode("ascii"))
+    reparse_voices(pack)
+
+
+def es_comprimida(fbin: bytes) -> bool:
+    """Onda comprimida de Yamaha (cabecera APCp + WXC1), usada por voces de teclados anteriores."""
+    return fbin[:4] == b"FORM" and fbin[8:12] == b"YTWV" and fbin[12:16] == b"APCp" and b"WXC1" in fbin[12:80]
+
+
+RE_ONDA = r"<waveFile(?:Path)?>([0-9a-f]{40})</waveFile(?:Path)?>"   # referencia a una muestra (los dos formatos)
+
+
+def usa_onda(texto: str, uid: str) -> bool:
+    return f"<waveFilePath>{uid}</waveFilePath>" in texto or f"<waveFile>{uid}</waveFile>" in texto
+
+
+def referencias(xml: str) -> set[str]:
+    """Muestras que usa una voz: <waveFilePath> (voces normales y kits) y <waveFile> (voces EKB_LEGACY)."""
+    return set(re.findall(r"<waveFile(?:Path)?>([0-9a-f]{40})</waveFile(?:Path)?>", xml))
+
+
 def remove_unused_waves(pack: Pack) -> int:
     used = set()
     for r in pack.resources:
         if r.ext == "uvf":
-            used |= set(re.findall(r"<waveFilePath>([0-9a-f]{40})</waveFilePath>", r.get(b"FBIN").decode("utf-8")))
+            used |= referencias(r.get(b"FBIN").decode("utf-8", "replace"))
     before = len(pack.resources)
     pack.resources = [r for r in pack.resources if r.ext != "APCp" or r.uid in used]
     for uid in list(pack.waves):
@@ -561,9 +682,12 @@ def set_velocity_layers(pack: Pack, voice: Voice, waveform: int, layers: list[tu
         k = re.sub(r"<sampleSize>\d+</sampleSize>", f"<sampleSize>{w.frames + pad}</sampleSize>", k)
         k = re.sub(r"<loopEndPoint>\d+</loopEndPoint>", f"<loopEndPoint>{w.frames}</loopEndPoint>", k)
         k = re.sub(r"<loopStartPoint>\d+</loopStartPoint>", "<loopStartPoint>0</loopStartPoint>", k)
-        nsamples += k.count("<sample ")
+        # muestras que suenan A LA VEZ: con capas de velocidad solo suena una capa por golpe
+        nsamples = max(nsamples, k.count("<sample "))
         new_kbs.append(k)
     new_wf = wf[:kbs[0].start()] + "".join(new_kbs) + wf[kbs[-1].end():]
+    # maxSampleCount = muestras de una capa (1 mono, 2 estéreo), no la suma de todas: con la suma
+    # Expansion Manager no deja instalar el kit («This content cannot be installed on the selected instrument»)
     new_wf = re.sub(r"<maxSampleCount>\d+</maxSampleCount>", f"<maxSampleCount>{nsamples}</maxSampleCount>", new_wf, count=1)
     xml = xml[:m.start()] + new_wf + xml[m.end():]
     r.set(b"FBIN", xml.encode("utf-8"))

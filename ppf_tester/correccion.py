@@ -119,7 +119,7 @@ def _set_alternate_group(pack: Pack, notes=(42, 44, 46), group: int = 1) -> bool
             changed = True
             return re.sub(r"<alternateGroup>\d+</alternateGroup>", f"<alternateGroup>{group}</alternateGroup>", m.group(0))
 
-        xml = re.sub(r'<voiceElement number="(\d+)".*?</voiceElement>', sub, xml, flags=re.S)
+        xml = re.sub(r'<voiceElement\b[^>]*?\bnumber="(\d+)"[^>]*>.*?</voiceElement>', sub, xml, flags=re.S)
         r.set(b"FBIN", xml.encode("utf-8"))
     return changed
 
